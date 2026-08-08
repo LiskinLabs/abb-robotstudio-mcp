@@ -19,6 +19,7 @@ const BLOCK_PAIRS: Record<string, { closer: string; label: string }> = {
 
 const OPENERS = new Set(Object.keys(BLOCK_PAIRS));
 const CLOSERS = new Set(Object.values(BLOCK_PAIRS).map((p) => p.closer));
+const SPLIT_REGEX = /[\s(),;:=+*/\-<>[\]{}"\\]+/;
 
 interface BlockEntry {
   keyword: string; // "IF", "PROC", "FOR", etc.
@@ -59,7 +60,7 @@ export function validateRapidCode(code: string): RapidValidationResult {
     // Tokenize the line (case-insensitive for RAPID keywords)
     const tokens = rawLine
       .toUpperCase()
-      .split(/[\s(),;:=+*/\-<>\[\]{}"\\]+/)
+      .split(SPLIT_REGEX)
       .filter((t) => t.length > 0);
 
     // Skip identifier tokens after MODULE, PROC, FUNC declarations
@@ -135,15 +136,26 @@ export function validateRapidCode(code: string): RapidValidationResult {
   }
 
   // ── Warnings ───────────────────────────────────────────
-  const hasModule =
-    lines.some((l) => /^\s*MODULE\s+\w+/i.test(l)) ||
-    !lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l));
-  if (!hasModule && lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l))) {
-    warnings.push("No MODULE wrapper found — code may be a fragment");
+  // ⚡ Bolt Performance Optimization: Single pass O(n) loop to replace
+  // multiple Array.filter / Array.some calls which caused O(5n) iteration.
+  let hasModuleDef = false;
+  let procCount = 0;
+  let funcCount = 0;
+  const PROC_RE = /^\s*PROC\s+/i;
+  const FUNC_RE = /^\s*FUNC\s+/i;
+  const MOD_RE = /^\s*MODULE\s+\w+/i;
+
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (PROC_RE.test(l)) procCount++;
+    else if (FUNC_RE.test(l)) funcCount++;
+    else if (!hasModuleDef && MOD_RE.test(l)) hasModuleDef = true;
   }
 
-  const procCount = lines.filter((l) => /^\s*PROC\s+/i.test(l)).length;
-  const funcCount = lines.filter((l) => /^\s*FUNC\s+/i.test(l)).length;
+  const hasModule = hasModuleDef || (procCount === 0 && funcCount === 0);
+  if (!hasModule && (procCount > 0 || funcCount > 0)) {
+    warnings.push("No MODULE wrapper found — code may be a fragment");
+  }
   if (procCount === 0 && funcCount === 0 && lines.length > 5) {
     warnings.push("No PROC or FUNC found in module");
   }
