@@ -20,6 +20,8 @@ const BLOCK_PAIRS: Record<string, { closer: string; label: string }> = {
 const OPENERS = new Set(Object.keys(BLOCK_PAIRS));
 const CLOSERS = new Set(Object.values(BLOCK_PAIRS).map((p) => p.closer));
 
+const splitRegex = /[\s(),;:=+*/\-<>\[\]{}"\\]+/;
+
 interface BlockEntry {
   keyword: string; // "IF", "PROC", "FOR", etc.
   line: number;
@@ -52,6 +54,10 @@ export function validateRapidCode(code: string): RapidValidationResult {
   const lines = clean.split("\n");
   const stack: BlockEntry[] = [];
 
+  let hasModuleDef = false;
+  let procCount = 0;
+  let funcCount = 0;
+
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
     const lineNum = i + 1;
@@ -59,8 +65,14 @@ export function validateRapidCode(code: string): RapidValidationResult {
     // Tokenize the line (case-insensitive for RAPID keywords)
     const tokens = rawLine
       .toUpperCase()
-      .split(/[\s(),;:=+*/\-<>\[\]{}"\\]+/)
+      .split(splitRegex)
       .filter((t) => t.length > 0);
+
+    if (tokens.length > 0) {
+      if (tokens[0] === "MODULE") hasModuleDef = true;
+      else if (tokens[0] === "PROC") procCount++;
+      else if (tokens[0] === "FUNC") funcCount++;
+    }
 
     // Skip identifier tokens after MODULE, PROC, FUNC declarations
     let skipCount = 0;
@@ -135,15 +147,11 @@ export function validateRapidCode(code: string): RapidValidationResult {
   }
 
   // ── Warnings ───────────────────────────────────────────
-  const hasModule =
-    lines.some((l) => /^\s*MODULE\s+\w+/i.test(l)) ||
-    !lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l));
-  if (!hasModule && lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l))) {
+  const hasModule = hasModuleDef || (procCount === 0 && funcCount === 0);
+  if (!hasModule && (procCount > 0 || funcCount > 0)) {
     warnings.push("No MODULE wrapper found — code may be a fragment");
   }
 
-  const procCount = lines.filter((l) => /^\s*PROC\s+/i.test(l)).length;
-  const funcCount = lines.filter((l) => /^\s*FUNC\s+/i.test(l)).length;
   if (procCount === 0 && funcCount === 0 && lines.length > 5) {
     warnings.push("No PROC or FUNC found in module");
   }
