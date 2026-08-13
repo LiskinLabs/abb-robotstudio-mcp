@@ -20,6 +20,8 @@ const BLOCK_PAIRS: Record<string, { closer: string; label: string }> = {
 const OPENERS = new Set(Object.keys(BLOCK_PAIRS));
 const CLOSERS = new Set(Object.values(BLOCK_PAIRS).map((p) => p.closer));
 
+const TOKEN_REGEX = /[^\s(),;:=+*/\-<>\[\]{}"\\]+/g;
+
 interface BlockEntry {
   keyword: string; // "IF", "PROC", "FOR", etc.
   line: number;
@@ -59,8 +61,7 @@ export function validateRapidCode(code: string): RapidValidationResult {
     // Tokenize the line (case-insensitive for RAPID keywords)
     const tokens = rawLine
       .toUpperCase()
-      .split(/[\s(),;:=+*/\-<>\[\]{}"\\]+/)
-      .filter((t) => t.length > 0);
+      .match(TOKEN_REGEX) || [];
 
     // Skip identifier tokens after MODULE, PROC, FUNC declarations
     let skipCount = 0;
@@ -80,7 +81,7 @@ export function validateRapidCode(code: string): RapidValidationResult {
       if (OPENERS.has(token)) {
         // IF is special: only track block IF (IF ... THEN on same line)
         if (token === "IF") {
-          const hasThen = tokens.includes("THEN");
+          const hasThen = (tokens as string[]).includes("THEN");
           if (!hasThen) continue; // compact IF — no ENDIF needed
         }
         stack.push({ keyword: token, line: lineNum });
