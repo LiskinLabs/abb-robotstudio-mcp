@@ -52,6 +52,10 @@ export function validateRapidCode(code: string): RapidValidationResult {
   const lines = clean.split("\n");
   const stack: BlockEntry[] = [];
 
+  let foundModule = false;
+  let procCount = 0;
+  let funcCount = 0;
+
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
     const lineNum = i + 1;
@@ -76,6 +80,11 @@ export function validateRapidCode(code: string): RapidValidationResult {
     }
 
     for (const token of filtered) {
+      // Track declarations for warnings to avoid extra loops later
+      if (token === "MODULE") foundModule = true;
+      if (token === "PROC") procCount++;
+      if (token === "FUNC") funcCount++;
+
       // ── Track openers ──────────────────────────
       if (OPENERS.has(token)) {
         // IF is special: only track block IF (IF ... THEN on same line)
@@ -135,15 +144,11 @@ export function validateRapidCode(code: string): RapidValidationResult {
   }
 
   // ── Warnings ───────────────────────────────────────────
-  const hasModule =
-    lines.some((l) => /^\s*MODULE\s+\w+/i.test(l)) ||
-    !lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l));
-  if (!hasModule && lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l))) {
+  const hasModule = foundModule || !(procCount > 0 || funcCount > 0);
+  if (!hasModule && (procCount > 0 || funcCount > 0)) {
     warnings.push("No MODULE wrapper found — code may be a fragment");
   }
 
-  const procCount = lines.filter((l) => /^\s*PROC\s+/i.test(l)).length;
-  const funcCount = lines.filter((l) => /^\s*FUNC\s+/i.test(l)).length;
   if (procCount === 0 && funcCount === 0 && lines.length > 5) {
     warnings.push("No PROC or FUNC found in module");
   }
