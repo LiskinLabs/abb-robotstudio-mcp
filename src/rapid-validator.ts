@@ -53,8 +53,22 @@ export function validateRapidCode(code: string): RapidValidationResult {
   const lines = clean.split("\n");
   const stack: BlockEntry[] = [];
 
+  let hasModule = false;
+  let procCount = 0;
+  let funcCount = 0;
+
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
+
+    // Check module/proc/func presence for warnings (optimized)
+    // We use a simple regex match for the start of the line to catch spaces/tabs after keywords
+    const match = /^(MODULE|PROC|FUNC)\s/i.exec(rawLine.trimStart());
+    if (match) {
+      const kw = match[1].toUpperCase();
+      if (kw === "MODULE") hasModule = true;
+      else if (kw === "PROC") procCount++;
+      else if (kw === "FUNC") funcCount++;
+    }
     const lineNum = i + 1;
 
     // Tokenize the line (case-insensitive for RAPID keywords)
@@ -138,15 +152,13 @@ export function validateRapidCode(code: string): RapidValidationResult {
   }
 
   // ── Warnings ───────────────────────────────────────────
-  const hasModule =
-    lines.some((l) => /^\s*MODULE\s+\w+/i.test(l)) ||
-    !lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l));
-  if (!hasModule && lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l))) {
+  // If there are no procs/funcs, it might just be a datamodule, so hasModule isn't strictly necessary to validate code blocks,
+  // but to preserve existing behavior:
+  const isFragment = !hasModule && (procCount > 0 || funcCount > 0);
+  if (isFragment) {
     warnings.push("No MODULE wrapper found — code may be a fragment");
   }
 
-  const procCount = lines.filter((l) => /^\s*PROC\s+/i.test(l)).length;
-  const funcCount = lines.filter((l) => /^\s*FUNC\s+/i.test(l)).length;
   if (procCount === 0 && funcCount === 0 && lines.length > 5) {
     warnings.push("No PROC or FUNC found in module");
   }
