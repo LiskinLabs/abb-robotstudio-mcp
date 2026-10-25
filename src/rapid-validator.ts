@@ -26,6 +26,8 @@ interface BlockEntry {
   line: number;
 }
 
+const SPLIT_REGEX = /[\s(),;:=+*/\-<>\[\]{}"\\]+/;
+
 export interface RapidValidationError {
   line: number;
   message: string;
@@ -53,6 +55,11 @@ export function validateRapidCode(code: string): RapidValidationResult {
   const lines = clean.split("\n");
   const stack: BlockEntry[] = [];
 
+  let hasModuleDef = false;
+  let hasProcOrFunc = false;
+  let procCount = 0;
+  let funcCount = 0;
+
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
     const lineNum = i + 1;
@@ -62,13 +69,21 @@ export function validateRapidCode(code: string): RapidValidationResult {
     const noStrings = rawLine.replace(/"(?:[^"\\]|\\.)*"/g, '""');
     const tokens = noStrings
       .toUpperCase()
-      .split(/[\s(),;:=+*/\-<>\[\]{}"\\]+/)
+      .split(SPLIT_REGEX)
       .filter((t) => t.length > 0);
 
     // Skip identifier tokens after MODULE, PROC, FUNC declarations
     let skipCount = 0;
     const filtered: string[] = [];
-    for (const tok of tokens) {
+    for (let j = 0; j < tokens.length; j++) {
+      const tok = tokens[j];
+
+      if (j === 0) {
+        if (!hasModuleDef && tok === "MODULE" && tokens.length > 1) hasModuleDef = true;
+        if (tok === "PROC" && tokens.length > 1) { procCount++; hasProcOrFunc = true; }
+        if (tok === "FUNC" && tokens.length > 1) { funcCount++; hasProcOrFunc = true; }
+      }
+
       if (skipCount > 0) { skipCount--; continue; }
       if (tok === "MODULE" || tok === "PROC") {
         skipCount = 1; // next token is the name, not a keyword
@@ -138,15 +153,11 @@ export function validateRapidCode(code: string): RapidValidationResult {
   }
 
   // ── Warnings ───────────────────────────────────────────
-  const hasModule =
-    lines.some((l) => /^\s*MODULE\s+\w+/i.test(l)) ||
-    !lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l));
-  if (!hasModule && lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l))) {
+  const hasModule = hasModuleDef || !hasProcOrFunc;
+  if (!hasModule && hasProcOrFunc) {
     warnings.push("No MODULE wrapper found — code may be a fragment");
   }
 
-  const procCount = lines.filter((l) => /^\s*PROC\s+/i.test(l)).length;
-  const funcCount = lines.filter((l) => /^\s*FUNC\s+/i.test(l)).length;
   if (procCount === 0 && funcCount === 0 && lines.length > 5) {
     warnings.push("No PROC or FUNC found in module");
   }
