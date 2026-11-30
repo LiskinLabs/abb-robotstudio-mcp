@@ -369,6 +369,33 @@ server.tool("rs_mechanism_joints", "Read the joint values, limits and named pose
   } catch (e: any) { return err(e); } }
 );
 
+server.tool("rs_create_workobject", "MODIFIES THE STATION. Create a work object (RAPID wobjdata) in the station, Paths & Targets: user frame at position (mm) and eulerZYX_deg [rx,ry,rz] in station coordinates, object frame identity, declared in the given RAPID module. With update=true, moves an existing work object instead. Station only (one undo step, not saved): RobotStudio 'Synchronize to RAPID' writes it to the controller. Read work objects with rs_get_station_logic (frames=true).",
+  {
+    name: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,31}$/),
+    position: z.tuple([z.number(), z.number(), z.number()]),
+    eulerZYX_deg: z.tuple([z.number(), z.number(), z.number()]).optional(),
+    module: z.string().optional().describe("RAPID module of a new work object, e.g. CalibData"),
+    task: z.string().optional().describe("Task, needed when several tasks exist"),
+    controller: z.string().optional(),
+    update: z.boolean().optional().describe("Move an existing work object of that name instead of failing"),
+  },
+  async (args) => { try {
+    return ok(await bridge("/workobjects/create", "POST", args, 60000));
+  } catch (e: any) { return err(e); } }
+);
+
+server.tool("rs_delete_workobjects", "MODIFIES THE STATION. Delete work objects (RAPID wobjdata) from the station, Paths & Targets. All names must exist, otherwise nothing is deleted. Refuses work objects used by station instructions unless force=true. Station only (one undo step, not saved); a work object still declared in a RAPID module comes back at the next 'Synchronize to station'.",
+  {
+    names: z.array(z.string().min(1)).min(1),
+    task: z.string().optional(),
+    controller: z.string().optional(),
+    force: z.boolean().optional(),
+  },
+  async (args) => { try {
+    return ok(await bridge("/workobjects/delete", "POST", args, 60000));
+  } catch (e: any) { return err(e); } }
+);
+
 server.tool("rs_get_smartcomponent_library", "List the built-in SmartComponents (Source, Sink, LinearMover2, Attacher, LogicGate, Timer...) that rs_edit_station_logic can create with op=create + library.", {},
   async () => { try { return ok(await bridge("/station/logic/library")); } catch (e: any) { return err(e); } }
 );
@@ -1298,7 +1325,7 @@ async function main() {
   console.error("  SDK Bridge: " + BRIDGE_URL + " (TcpListener, no admin rights)");
   console.error("  RWS:        " + getRwsUrl() + " (runtime-switchable via rws_set_controller_url)");
   console.error("  Safety:     RAPID validation + pre-simulation error guard");
-  console.error("  Tools:      rs_* (51) + rws_* (32) = 83 total");
+  console.error("  Tools:      rs_* (53) + rws_* (32) = 85 total");
   console.error("  RULES:      NEVER run simulation if RAPID errors exist");
 }
 

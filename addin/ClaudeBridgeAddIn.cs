@@ -401,6 +401,12 @@ namespace ClaudeBridge
                 case "/mechanism/joints":
                     if (method != "POST") throw new Exception("POST required");
                     return MechanismJoints(body);
+                case "/workobjects/create":
+                    if (method != "POST") throw new Exception("POST required");
+                    return CreateWorkObject(body);
+                case "/workobjects/delete":
+                    if (method != "POST") throw new Exception("POST required");
+                    return DeleteWorkObjects(body);
 
                 // ── RAPID ─────────────────────────────────────
                 case "/rapid/tasks":          return GetRapidTasks();
