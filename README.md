@@ -119,6 +119,12 @@ curl http://localhost:58080/ping
 
 ---
 
+## 🤖 Several controllers
+
+Every `rs_*` and `rws_*` tool (except `rs_ping` and `rws_set_controller_url`) takes an optional `controller` (the controller's name in the station). `rs_*` tools then work on that controller instead of the first one; `rws_*` tools call the RWS URL registered for that name with `rws_set_controller_url` (`name` + `url`) or the `ABB_RWS_CONTROLLERS` JSON env var. Each controller keeps its own RWS session.
+
+---
+
 ## 🔒 Safety Guardrails
 
 - **Zero-Accident Policy:** `rs_start_simulation` and `rws_start_program` automatically scan the controller event log for active RAPID and syntax errors before allowing execution.

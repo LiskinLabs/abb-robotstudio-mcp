@@ -259,7 +259,13 @@ namespace ClaudeBridge
                         // Geometry analysis of large imported parts can take minutes
                         int uiTimeout = path == "/station/object/parts" ? 300 : 30;
                         result = RunOnUIThread(() =>
-                            Route(path, method, body, query), uiTimeout);
+                        {
+                            // Requests run one at a time on the UI thread: the target controller
+                            // (query ?controller= or JSON body "controller") holds for this request only.
+                            _requestController = RequestedController(query, body);
+                            try { return Route(path, method, body, query); }
+                            finally { _requestController = null; }
+                        }, uiTimeout);
                     }
                     catch (Exception ex)
                     {
@@ -481,12 +487,38 @@ namespace ClaudeBridge
             return s;
         }
 
+        // Controller named by the current request (several controllers, one per robot); null = the first one.
+        private string _requestController;
+
+        private static string RequestedController(NameValueCollection query, string body)
+        {
+            var q = query?["controller"];
+            if (!string.IsNullOrWhiteSpace(q)) return q.Trim();
+            if (!string.IsNullOrEmpty(body) && body.TrimStart().StartsWith("{"))
+            {
+                try
+                {
+                    var c = (string)JObject.Parse(body)["controller"];
+                    if (!string.IsNullOrWhiteSpace(c)) return c.Trim();
+                }
+                catch { }
+            }
+            return null;
+        }
+
         private VirtualController GetController()
         {
             var station = GetActiveStation();
             if (station.VirtualControllers.Count == 0)
                 throw new Exception("No controller in station");
-            return station.VirtualControllers[0];
+            if (string.IsNullOrEmpty(_requestController))
+                return station.VirtualControllers[0];
+            foreach (VirtualController vc in station.VirtualControllers)
+                if (string.Equals(vc.Name, _requestController, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(vc.SystemId, _requestController, StringComparison.OrdinalIgnoreCase))
+                    return vc;
+            var names = string.Join(", ", station.VirtualControllers.Cast<VirtualController>().Select(v => v.Name));
+            throw new Exception("Controller '" + _requestController + "' not found in the station. Controllers: " + names);
         }
 
         private Controller ConnectToController()

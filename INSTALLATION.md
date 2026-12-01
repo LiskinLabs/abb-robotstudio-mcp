@@ -272,6 +272,13 @@ Garde-fous à connaître :
 - Les chemins de fichiers du contrôleur sont contrôlés : `..` est refusé et la partition `$SYSTEM` est protégée.
 - `rws_set_controller_url` change la cible RWS **pour la session en cours seulement**. Au redémarrage, c'est `ABB_RWS_URL` qui s'applique.
 
+### Plusieurs contrôleurs (un par robot)
+
+Tous les outils `rs_*` et `rws_*`, sauf `rs_ping` et `rws_set_controller_url`, acceptent un paramètre facultatif `controller` : le nom du contrôleur dans la station (par exemple `IRB460_110_240_2`).
+- Outils `rs_*` : l'add-in travaille sur ce contrôleur. Sans `controller`, il prend le premier contrôleur de la station, comme avant.
+- Outils `rws_*` : l'appel part vers l'adresse RWS enregistrée pour ce nom. On l'enregistre avec `rws_set_controller_url` (`name` + `url`), ou au démarrage avec la variable `ABB_RWS_CONTROLLERS`, un objet JSON `{"IRB460_110_240_1":"https://127.0.0.1:80","IRB460_110_240_2":"https://127.0.0.1:<port>"}`. Sans `controller`, l'adresse par défaut s'applique. Chaque contrôleur garde sa propre session RWS (cookies, authentification). `rws_set_controller_url` sans `url` liste les adresses enregistrées.
+- La vérification de sécurité de `rs_start_simulation` ne lit que le journal du contrôleur demandé (le premier par défaut).
+
 ### 7.3 Exemples de demandes
 
 | Vous demandez | Outil utilisé |

@@ -12,8 +12,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { BRIDGE_URL, getRwsUrl, setRwsUrl, LARGE_MODULE_THRESHOLD } from "./config.js";
-import { bridge } from "./bridge-client.js";
+import { BRIDGE_URL, getRwsUrl, setRwsUrl, LARGE_MODULE_THRESHOLD, runWithRwsUrl, setControllerUrl, getControllerUrl, listControllerUrls } from "./config.js";
+import { bridge, runWithController } from "./bridge-client.js";
 import {
   rws, rwsExtract, rwsExtractAll, rwsPostForm,
   resetRwsSession, withWriteAccess, withRapidWriteAccess, rwsPostAction, RwsError,
@@ -112,6 +112,35 @@ const server = new McpServer({
   name: "abb-robotstudio",
   version: "3.0.0",
 });
+
+// ── Several controllers (one per robot) ─────────────────────
+// Every rs_* and rws_* tool gets an optional `controller` (the controller's name in the station).
+// rs_*: the add-in works on that controller instead of the first one.
+// rws_*: the call goes to the URL registered for that name (rws_set_controller_url name + url).
+const CONTROLLER_PARAM = z.string().optional().describe(
+  "Controller name (station with several controllers, one per robot). Absent: rs_* tools use the first controller of the station, rws_* tools the current RWS URL.");
+{
+  const origTool = (server.tool as any).bind(server);
+  (server as any).tool = (name: string, ...rest: any[]) => {
+    if (!/^(rs|rws)_/.test(name) || name === "rws_set_controller_url" || name === "rs_ping")
+      return origTool(name, ...rest);
+    const cb = rest[rest.length - 1];
+    let shapeIdx = rest.findIndex((a, i) => i < rest.length - 1 && a && typeof a === "object" && !Array.isArray(a));
+    if (shapeIdx < 0) { rest.splice(rest.length - 1, 0, {}); shapeIdx = rest.length - 2; }
+    const shape = rest[shapeIdx];
+    if (!("controller" in shape)) rest[shapeIdx] = { ...shape, controller: CONTROLLER_PARAM };
+    rest[rest.length - 1] = (args: any, extra: any) => {
+      const target: string | undefined = args?.controller;
+      if (name.startsWith("rws_") && target) {
+        let url: string;
+        try { url = getControllerUrl(target); } catch (e: any) { return err(e); }
+        return runWithRwsUrl(url, () => cb(args, extra));
+      }
+      return runWithController(target, () => cb(args, extra));
+    };
+    return origTool(name, ...rest);
+  };
+}
 
 // ═══════════════════════════════════════════════════════════════
 // ██  SDK TOOLS (rs_*) — RobotStudio via Add-In                ██
@@ -726,11 +755,17 @@ server.tool("rs_check_safety", "Check if it is safe to start simulation (no RAPI
 
 // ── NEW: Runtime URL Switching ───────────────────────────────
 
-server.tool("rws_set_controller_url", "Switch RWS target controller at runtime (virtual ↔ real, no restart needed)",
+server.tool("rws_set_controller_url", "Switch the RWS target controller at runtime (virtual ↔ real, no restart needed). With name: registers the URL of one controller of the station (one per robot) without changing the default; rws_* tools then reach it with controller=<name>. Without url: lists the registered controllers.",
   {
-    url: z.string().describe("New controller URL, e.g. 'http://localhost:80' (virtual) or 'http://192.168.125.1:80' (real)"),
+    url: z.string().optional().describe("Controller URL, e.g. 'https://127.0.0.1:80' (virtual) or 'http://192.168.125.1:80' (real)"),
+    name: z.string().optional().describe("Controller name to register this URL for (e.g. IRB460_110_240_2); absent = change the default URL"),
   },
-  async ({ url }) => { try {
+  async ({ url, name }) => { try {
+    if (!url) return ok({ default: getRwsUrl(), controllers: listControllerUrls() });
+    if (name) {
+      const u = setControllerUrl(name, url);
+      return ok({ controller: name, url: u, controllers: listControllerUrls() });
+    }
     const previous = getRwsUrl();
     setRwsUrl(url);
     resetRwsSession(); // force fresh auth for new controller
