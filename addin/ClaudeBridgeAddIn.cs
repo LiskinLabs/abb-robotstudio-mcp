@@ -491,6 +491,22 @@ namespace ClaudeBridge
 
         private Controller ConnectToController()
         {
+            var ctrlInfo = FindControllerInfo();
+            try
+            {
+                var controller = Controller.Connect(ctrlInfo, ConnectionType.Standalone, false);
+                controller.Logon(UserInfo.DefaultUser);
+                return controller;
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new Exception("Controller connection was disposed. The virtual controller may be restarting. Try again in a moment.");
+            }
+        }
+
+        /// <summary>Finds the PC SDK ControllerInfo (address, RWS port) of the station's virtual controller.</summary>
+        private ControllerInfo FindControllerInfo()
+        {
             var rsCtrl = GetController();
             var scanner = new NetworkScanner();
             scanner.Scan();
@@ -514,17 +530,7 @@ namespace ClaudeBridge
                     throw new Exception("Controller '" + rsCtrl.Name + "' not found. Available: [" + names + "]");
                 }
             }
-
-            try
-            {
-                var controller = Controller.Connect(ctrlInfo, ConnectionType.Standalone, false);
-                controller.Logon(UserInfo.DefaultUser);
-                return controller;
-            }
-            catch (ObjectDisposedException)
-            {
-                throw new Exception("Controller connection was disposed. The virtual controller may be restarting. Try again in a moment.");
-            }
+            return ctrlInfo;
         }
 
         private RsTask FindTask(VirtualController ctrl, string taskName)
@@ -1760,250 +1766,290 @@ namespace ClaudeBridge
             }
         }
 
+        // ── rs_read_module ──────────────────────────────────────────────────
+        //
+        // SAFETY RULE: reading a module must never write, overwrite or delete a file
+        // in the controller's HOME (or anywhere outside a scratch folder created here).
+        // HOME holds the module files the controller loads at each RAPID reset.
+        // Up to 2026-12-01 this method called module.SaveToFile("$HOME") and then
+        // deleted HOME/<module>.sysx: it overwrote program modules (Settings.modx,
+        // CalibData.modx) and deleted a system module file (PalShared.sysx).
+        //
+        // Strategies, in order:
+        //   1. RWS  GET /rw/rapid/tasks/{task}/modules/{module}/text  (live text, nothing written by us)
+        //   2. PC SDK Module.SaveToFile into a new, uniquely named scratch folder
+        //      ($TEMP/_claude_mod_<guid>, else $HOME/_claude_mod_<guid>), read, then
+        //      remove that scratch folder only.
+        //   3. Read-only copy of the module file on disk (may be older than the loaded module).
+
+        private const string ModuleScratchPrefix = "_claude_mod_";
+
         private object GetModuleText(string taskName, string moduleName)
         {
-            string step = "start";
+            taskName = string.IsNullOrWhiteSpace(taskName) ? "T_ROB1" : taskName;
+            // RAPID identifiers only: the name is used in URLs and file names.
+            if (string.IsNullOrWhiteSpace(moduleName) ||
+                !System.Text.RegularExpressions.Regex.IsMatch(moduleName, @"^[A-Za-z][A-Za-z0-9_]{0,31}$"))
+                throw new Exception("Invalid module name '" + moduleName + "' (RAPID identifier expected)");
+            if (!System.Text.RegularExpressions.Regex.IsMatch(taskName, @"^[A-Za-z][A-Za-z0-9_]{0,31}$"))
+                throw new Exception("Invalid task name '" + taskName + "' (RAPID identifier expected)");
+
+            var attempts = new List<string>();
+
+            // Strategy 1: RWS
             try
             {
-                step = "ConnectToController";
-                using (var controller = ConnectToController())
-                {
-                    step = "GetTask(" + taskName + ")";
-                    var task = controller.Rapid.GetTask(taskName ?? "T_ROB1");
+                var rwsText = ReadModuleTextRws(taskName, moduleName, attempts);
+                if (rwsText != null)
+                    return new { task = taskName, module = moduleName, text = rwsText, source = "rws" };
+            }
+            catch (Exception ex)
+            {
+                attempts.Add("RWS: " + ex.Message);
+            }
 
-                    step = "GetModule(" + moduleName + ")";
-                    object module = null;
-                    bool isSystem = false;
+            using (var controller = ConnectToController())
+            {
+                var task = controller.Rapid.GetTask(taskName);
+                Module module = null;
+                bool isSystem = false;
+                try
+                {
+                    module = task.GetModule(moduleName);
+                    if (module != null) isSystem = module.IsSystem;
+                }
+                catch (Exception ex)
+                {
+                    attempts.Add("GetModule: " + ex.Message);
+                }
+
+                // Strategy 2: SDK save into a scratch folder of our own
+                if (module != null)
+                {
+                    var sdkText = SaveModuleToScratch(controller, module, moduleName, attempts);
+                    if (sdkText != null)
+                        return new { task = taskName, module = moduleName, type = isSystem ? "system" : "program", text = sdkText, source = "sdk" };
+                }
+
+                // Strategy 3: read-only disk copy
+                var disk = ReadModuleDiskCopy(controller, moduleName, attempts);
+                if (disk != null)
+                {
+                    return new
+                    {
+                        task = taskName, module = moduleName, type = isSystem ? "system" : "program",
+                        text = disk.Item1,
+                        source = "disk: " + disk.Item2,
+                        note = "Read from a file on the virtual controller's disk; it may be older than the module loaded in the controller."
+                    };
+                }
+            }
+
+            throw new Exception("Cannot read module '" + moduleName + "' in task '" + taskName + "'. Tried: " + string.Join(" | ", attempts));
+        }
+
+        /// <summary>
+        /// Reads the live module text through RWS. RobotWare 8 (RWS 2) answers either with the
+        /// text inline (class "module-text", XML-escaped) or with metadata whose "file-path"
+        /// (e.g. /TEMP/pusres.12) names a temporary file the controller wrote; that file is
+        /// downloaded through /fileservice. Nothing is written or deleted by this method.
+        /// </summary>
+        private string ReadModuleTextRws(string taskName, string moduleName, List<string> attempts)
+        {
+            var info = FindControllerInfo();
+            var host = info.IPAddress != null ? info.IPAddress.ToString() : "127.0.0.1";
+            if (host.Contains(":")) host = "[" + host + "]";
+            int port = info.WebServicesPort > 0 ? info.WebServicesPort : 80;
+            bool loopback = info.IPAddress == null || IPAddress.IsLoopback(info.IPAddress);
+
+            var path = "/rw/rapid/tasks/" + Uri.EscapeDataString(taskName)
+                     + "/modules/" + Uri.EscapeDataString(moduleName) + "/text";
+
+            foreach (var scheme in new[] { "https", "http" })
+            {
+                var baseUrl = scheme + "://" + host + ":" + port;
+                var handler = new HttpClientHandler
+                {
+                    Credentials = new NetworkCredential("Default User", "robotics"),
+                    PreAuthenticate = true,
+                    UseCookies = true,
+                    CookieContainer = new CookieContainer(),
+                };
+                // Virtual controllers use a self-signed certificate: accept it on loopback only.
+                if (loopback)
+                    handler.ServerCertificateCustomValidationCallback = (msg, cert, chain, errors) => true;
+
+                using (handler)
+                using (var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) })
+                {
+                    http.DefaultRequestHeaders.Accept.ParseAdd("application/xhtml+xml;v=2.0");
                     try
                     {
-                        module = task.GetModule(moduleName);
-                        if (module == null)
-                            isSystem = true; // treat as system module
-                        else
-                            isSystem = TryGetStringProperty(module, "IsSystem") == "True";
+                        var resp = http.GetAsync(baseUrl + path).Result;
+                        var body = resp.Content.ReadAsStringAsync().Result;
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            attempts.Add("RWS " + scheme + ": HTTP " + (int)resp.StatusCode);
+                            continue;
+                        }
+
+                        var inline = RwsField(body, "module-text");
+                        if (!string.IsNullOrEmpty(inline))
+                            return WebUtility.HtmlDecode(inline);
+
+                        var filePath = RwsField(body, "file-path");
+                        var m = System.Text.RegularExpressions.Regex.Match(filePath ?? "",
+                            @"^\$?/?(TEMP|HOME|SYSTEM)/(.+)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                        if (!m.Success)
+                        {
+                            attempts.Add("RWS " + scheme + ": no module-text nor file-path in answer");
+                            return null;
+                        }
+                        var remote = "$" + m.Groups[1].Value.ToUpperInvariant() + "/" + m.Groups[2].Value;
+                        var fileResp = http.GetAsync(baseUrl + "/fileservice/" + Uri.EscapeDataString(remote)).Result;
+                        if (!fileResp.IsSuccessStatusCode)
+                        {
+                            attempts.Add("RWS fileservice " + remote + ": HTTP " + (int)fileResp.StatusCode);
+                            return null;
+                        }
+                        return fileResp.Content.ReadAsStringAsync().Result;
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // System modules may throw on GetModule — treat as system
-                        isSystem = true;
+                        var inner = ex is AggregateException && ex.InnerException != null ? ex.InnerException : ex;
+                        attempts.Add("RWS " + scheme + ": " + inner.Message);
+                    }
+                    finally
+                    {
+                        // Free the RWS session (limited number of sessions on the controller).
+                        try { http.GetAsync(baseUrl + "/logout").Wait(3000); } catch { }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static string RwsField(string xml, string cls)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(xml ?? "",
+                "class=\"" + cls + "\"[^>]*>([^<]*)<", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value.Trim() : null;
+        }
+
+        /// <summary>
+        /// Saves the module with the PC SDK into a new scratch folder (never into HOME itself),
+        /// downloads the saved file whatever its extension (.mod/.modx/.sys/.sysx), then removes
+        /// that scratch folder only.
+        /// </summary>
+        private string SaveModuleToScratch(Controller controller, Module module, string moduleName, List<string> attempts)
+        {
+            foreach (var root in new[] { "$TEMP", "$HOME" })
+            {
+                var dirName = ModuleScratchPrefix + Guid.NewGuid().ToString("N");
+                var dir = root + "/" + dirName;
+                bool created = false;
+                string localFile = null;
+                try
+                {
+                    if (controller.FileSystem.DirectoryExists(dir))
+                        throw new Exception("scratch folder " + dir + " already exists");
+                    controller.FileSystem.CreateDirectory(dir);
+                    created = true;
+
+                    module.SaveToFile(dir);
+
+                    var entries = controller.FileSystem.GetFilesAndDirectories(dir + "/*")
+                        .Where(e => !(e is ABB.Robotics.Controllers.FileSystemDomain.ControllerDirectoryInfo))
+                        .ToList();
+                    var hit = entries.FirstOrDefault(e =>
+                                  Path.GetFileNameWithoutExtension(e.Name).Equals(moduleName, StringComparison.OrdinalIgnoreCase))
+                              ?? (entries.Count == 1 ? entries[0] : null);
+                    if (hit == null)
+                    {
+                        attempts.Add("SDK SaveToFile(" + dir + "): saved file not found (" +
+                                     string.Join(", ", entries.Select(e => e.Name)) + ")");
+                        continue;
                     }
 
                     var localDir = Path.Combine(Path.GetTempPath(), "claude_rapid");
                     Directory.CreateDirectory(localDir);
-                    var localFile = Path.Combine(localDir, moduleName + ".mod");
-
-                    if (!isSystem)
+                    localFile = Path.Combine(localDir, dirName + "_" + hit.Name);
+                    controller.FileSystem.GetFile(dir + "/" + hit.Name, localFile, true);
+                    return File.ReadAllText(localFile);
+                }
+                catch (Exception ex)
+                {
+                    attempts.Add("SDK SaveToFile(" + dir + "): " + ex.Message);
+                }
+                finally
+                {
+                    if (localFile != null) { try { File.Delete(localFile); } catch { } }
+                    // Only the scratch folder created above is removed, never anything else.
+                    if (created && dir.EndsWith("/" + dirName, StringComparison.Ordinal))
                     {
-                        bool found = false;
-
-                        // Strategy 1: SaveProgramToFile (needs program loaded)
-                        step = "SaveProgramToFile";
-                        try
+                        try { controller.FileSystem.RemoveDirectory(dir, true); }
+                        catch (Exception ex)
                         {
-                            var remoteDir = "$HOME/_claude_tmp_prog";
-                            task.SaveProgramToFile(remoteDir);
-                            step = "FindInSavedProgram";
-                            var files = controller.FileSystem.GetFilesAndDirectories(remoteDir + "/*");
-                            string foundRemote = null;
-                            foreach (var f in files)
-                            {
-                                var fname = Path.GetFileNameWithoutExtension(f.Name);
-                                if (fname.Equals(moduleName, StringComparison.OrdinalIgnoreCase))
-                                { foundRemote = remoteDir + "/" + f.Name; break; }
-                            }
-                            if (foundRemote != null)
-                            {
-                                step = "GetFile(" + foundRemote + ")";
-                                controller.FileSystem.GetFile(foundRemote, localFile, true);
-                                string text = File.ReadAllText(localFile);
-                                try { controller.FileSystem.RemoveDirectory(remoteDir, true); } catch { }
-                                try { File.Delete(localFile); } catch { }
-                                return new { task = taskName, module = moduleName, type = "program", text };
-                            }
-                            try { controller.FileSystem.RemoveDirectory(remoteDir, true); } catch { }
-                        }
-                        catch (Exception saveEx)
-                        {
-                            Logger.AddMessage(new LogMessage("ClaudeBridge: SaveProgramToFile failed: " + saveEx.Message));
-                        }
-
-                        // Strategy 2: Try module.SaveToFile via reflection
-                        if (!found && module != null)
-                        {
-                            step = "ModuleSaveToFile";
-                            try
-                            {
-                                var saveMethod = module.GetType().GetMethod("SaveToFile", new[] { typeof(string) });
-                                if (saveMethod != null)
-                                {
-                                    saveMethod.Invoke(module, new object[] { "$HOME" });
-                                    var saveCtrl = GetController();
-                                    var savedFile = Path.Combine(saveCtrl.SystemPath, "HOME", moduleName + ".sysx");
-                                    if (File.Exists(savedFile))
-                                    {
-                                        string text = File.ReadAllText(savedFile);
-                                        try { File.Delete(savedFile); } catch { }
-                                        return new { task = taskName, module = moduleName, type = "program", text };
-                                    }
-                                }
-                            }
-                            catch (Exception modEx)
-                            {
-                                Logger.AddMessage(new LogMessage("ClaudeBridge: ModuleSaveToFile failed: " + modEx.Message));
-                            }
-                        }
-
-                        // Strategy 3: Search VC disk recursively
-                        step = "SearchVCDisk";
-                        var diskCtrl = GetController();
-                        var searchRoot = Path.Combine(diskCtrl.SystemPath, "HOME");
-                        if (Directory.Exists(searchRoot))
-                        {
-                            // Several copies may exist in sub-folders: take the most recent one
-                            var newest = new[] { "*.mod", "*.modx", "*.sys", "*.sysx", "*.pgf" }
-                                .SelectMany(p => Directory.GetFiles(searchRoot, p, SearchOption.AllDirectories))
-                                .Where(f => Path.GetFileNameWithoutExtension(f).Equals(moduleName, StringComparison.OrdinalIgnoreCase))
-                                .OrderByDescending(f => File.GetLastWriteTime(f))
-                                .FirstOrDefault();
-                            if (newest != null)
-                            {
-                                return new
-                                {
-                                    task = taskName, module = moduleName, type = "program",
-                                    text = File.ReadAllText(newest),
-                                    source = "disk: " + newest,
-                                    sourceModified = File.GetLastWriteTime(newest).ToString("yyyy-MM-dd HH:mm:ss"),
-                                    note = "Read from the virtual controller's disk copy; it may be older than the module loaded in the controller."
-                                };
-                            }
-                        }
-                        // Strategy 4: Controller filesystem search
-                        step = "ControllerFS";
-                        try
-                        {
-                            var ctrlFS = GetController();
-                            var searchPaths = new[] { "$HOME", "$SYSTEM", "$SYSTEM/RAPID", "$HOME/_claude_tmp_prog" };
-                            foreach (var sp in searchPaths)
-                            {
-                                try
-                                {
-                                    var entries = controller.FileSystem.GetFilesAndDirectories(sp + "/*");
-                                    foreach (var entry in entries)
-                                    {
-                                        if (Path.GetFileNameWithoutExtension(entry.Name).Equals(moduleName, StringComparison.OrdinalIgnoreCase))
-                                        {
-                                            step = "GetFile(" + sp + "/" + entry.Name + ")";
-                                            controller.FileSystem.GetFile(sp + "/" + entry.Name, localFile, true);
-                                            string text = File.ReadAllText(localFile);
-                                            try { File.Delete(localFile); } catch { }
-                                            return new { task = taskName, module = moduleName, type = "program", text };
-                                        }
-                                    }
-                                }
-                                catch { /* path may not exist */ }
-                            }
-                        }
-                        catch (Exception fsEx)
-                        {
-                            Logger.AddMessage(new LogMessage("ClaudeBridge: ControllerFS search failed: " + fsEx.Message));
-                        }
-
-                        // Strategy 5: RWS REST API (reads directly from controller memory)
-                        step = "RWS";
-                        try
-                        {
-                            using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) })
-                            {
-                                var auth = Convert.ToBase64String(Encoding.ASCII.GetBytes("Default User:robotics"));
-                                http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", auth);
-                                var rwsUrl = "http://localhost:80/rw/rapid/tasks/" + Uri.EscapeDataString(taskName ?? "T_ROB1")
-                                    + "/modules/" + Uri.EscapeDataString(moduleName) + "/text";
-                                var resp = http.GetAsync(rwsUrl).Result;
-                                if (resp.IsSuccessStatusCode)
-                                {
-                                    var xml = resp.Content.ReadAsStringAsync().Result;
-                                    // Extract text from RWS XML response
-                                    var m = System.Text.RegularExpressions.Regex.Match(xml,
-                                        @"class=""module-text""[^>]*>([^<]*)<", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                                    if (m.Success && m.Groups[1].Value.Trim().Length > 0)
-                                    {
-                                        return new { task = taskName, module = moduleName, type = "program", text = m.Groups[1].Value.Trim() };
-                                    }
-                                }
-                            }
-                        }
-                        catch (Exception rwsEx)
-                        {
-                            Logger.AddMessage(new LogMessage("ClaudeBridge: RWS fallback failed: " + rwsEx.Message));
-                        }
-
-                        throw new Exception("Cannot read module '" + moduleName + "'. Tried: SaveProgramToFile, ModuleSaveToFile, disk scan, controller FS, RWS API. VC path: " + searchRoot);
-                    }
-
-                    step = "SearchSystemModule";
-                    string[] searchDirs = { "$HOME", "$SYSTEM", "$SYSTEM/RAPID" };
-
-                    foreach (var dir in searchDirs)
-                    {
-                        try
-                        {
-                            var files = controller.FileSystem.GetFilesAndDirectories(dir + "/*");
-                            foreach (var f in files)
-                            {
-                                var fname = Path.GetFileNameWithoutExtension(f.Name);
-                                if (fname.Equals(moduleName, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    step = "GetFile(" + dir + "/" + f.Name + ")";
-                                    controller.FileSystem.GetFile(dir + "/" + f.Name, localFile, true);
-                                    string text = File.ReadAllText(localFile);
-                                    try { File.Delete(localFile); } catch { }
-                                    return new { task = taskName, module = moduleName, type = "system", text };
-                                }
-                            }
-                        }
-                        catch { }
-                    }
-
-                    step = "SaveToFile to $HOME";
-                    if (module != null)
-                    {
-                        var saveMethod = module.GetType().GetMethod("SaveToFile", new[] { typeof(string) });
-                        if (saveMethod != null)
-                            saveMethod.Invoke(module, new object[] { "$HOME" });
-                        else
-                            throw new Exception("SaveToFile method not found on " + module.GetType().FullName);
-                        step = "ReadFromDisk";
-                        var rsCtrl = GetController();
-                        var savedFile = Path.Combine(rsCtrl.SystemPath, "HOME", moduleName + ".sysx");
-                        if (File.Exists(savedFile))
-                        {
-                            string sysText = File.ReadAllText(savedFile);
-                            try { File.Delete(savedFile); } catch { }
-                            return new { task = taskName, module = moduleName, type = "system", text = sysText };
+                            Logger.AddMessage(new LogMessage("ClaudeBridge: could not remove scratch folder " + dir + ": " + ex.Message));
                         }
                     }
+                }
+            }
+            return null;
+        }
 
-                    // Last resort: read directly from VC disk
-                    var ctrl = GetController();
-                    var homePath = Path.Combine(ctrl.SystemPath, "HOME");
-                    if (Directory.Exists(homePath))
-                    {
-                        foreach (var f in Directory.GetFiles(homePath, "*.*"))
-                        {
-                            if (Path.GetFileNameWithoutExtension(f).Equals(moduleName, StringComparison.OrdinalIgnoreCase))
-                            {
-                                string text = File.ReadAllText(f);
-                                return new { task = taskName, module = moduleName, type = "system", text };
-                            }
-                        }
-                    }
-                    throw new Exception("Could not read module '" + moduleName + "' — tried SaveToFile and disk scan in " + homePath);
+        /// <summary>
+        /// Read-only fallback: finds a file named after the module in the virtual controller's
+        /// HOME (recursively, newest first, skipping our scratch folders), then in $SYSTEM.
+        /// Returns (text, path) or null. Never writes or deletes on the controller.
+        /// </summary>
+        private Tuple<string, string> ReadModuleDiskCopy(Controller controller, string moduleName, List<string> attempts)
+        {
+            var exts = new[] { ".mod", ".modx", ".sys", ".sysx" };
+            try
+            {
+                var home = Path.Combine(GetController().SystemPath, "HOME");
+                if (Directory.Exists(home))
+                {
+                    var newest = Directory.GetFiles(home, moduleName + ".*", SearchOption.AllDirectories)
+                        .Where(f => exts.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                        .Where(f => !f.Substring(home.Length).Split('\\', '/').Any(p => p.StartsWith("_claude", StringComparison.OrdinalIgnoreCase)))
+                        .OrderByDescending(f => File.GetLastWriteTime(f))
+                        .FirstOrDefault();
+                    if (newest != null)
+                        return Tuple.Create(File.ReadAllText(newest), newest + " (modified " + File.GetLastWriteTime(newest).ToString("yyyy-MM-dd HH:mm:ss") + ")");
                 }
             }
             catch (Exception ex)
             {
-                throw new Exception("GetModuleText failed at step '" + step + "': " + ex.GetType().Name + ": " + ex.Message);
+                attempts.Add("HOME disk scan: " + ex.Message);
             }
+
+            foreach (var dir in new[] { "$SYSTEM", "$SYSTEM/RAPID" })
+            {
+                try
+                {
+                    var hit = controller.FileSystem.GetFilesAndDirectories(dir + "/*")
+                        .FirstOrDefault(e => Path.GetFileNameWithoutExtension(e.Name).Equals(moduleName, StringComparison.OrdinalIgnoreCase)
+                                             && exts.Contains(Path.GetExtension(e.Name).ToLowerInvariant()));
+                    if (hit == null) continue;
+                    var localDir = Path.Combine(Path.GetTempPath(), "claude_rapid");
+                    Directory.CreateDirectory(localDir);
+                    var localFile = Path.Combine(localDir, Guid.NewGuid().ToString("N") + "_" + hit.Name);
+                    try
+                    {
+                        controller.FileSystem.GetFile(dir + "/" + hit.Name, localFile, true);
+                        return Tuple.Create(File.ReadAllText(localFile), dir + "/" + hit.Name);
+                    }
+                    finally { try { File.Delete(localFile); } catch { } }
+                }
+                catch (Exception ex)
+                {
+                    attempts.Add(dir + " scan: " + ex.Message);
+                }
+            }
+            attempts.Add("disk copy: not found");
+            return null;
         }
 
         private object SetModuleText(string taskName, string moduleName, string body)
