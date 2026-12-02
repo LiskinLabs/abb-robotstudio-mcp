@@ -609,7 +609,7 @@ server.tool("rs_get_modules", "List RAPID modules in a task (SDK)",
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rs_read_module", "Read full RAPID source code of a module (SDK)",
+server.tool("rs_read_module", "Read full RAPID source code of a module (add-in). Tries RWS first (live text), then a PC SDK save into a scratch folder that is removed afterwards, then a read-only disk copy (the answer then names the file and its date). Never writes or deletes module files in HOME.",
   { task: z.string(), module: z.string().describe("e.g. 'module_MAIN', 'module_EGM', 'Wizard_Params'") },
   async ({ task, module }) => { try {
     return ok(await bridge(`/rapid/module/text?task=${encodeURIComponent(task)}&module=${encodeURIComponent(module)}`, "GET", undefined, 30000));
