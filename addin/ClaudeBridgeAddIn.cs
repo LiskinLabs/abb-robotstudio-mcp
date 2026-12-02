@@ -26,7 +26,7 @@ namespace ClaudeBridge
     {
         private TcpListener _listener;
         private CancellationTokenSource _cts;
-        private const int Port = 58080;
+        private int Port => _port;
         private static readonly Queue<Action> _uiQueue = new Queue<Action>();
         private Thread _serverThread;
         private bool _shuttingDown;
@@ -37,14 +37,14 @@ namespace ClaudeBridge
         {
             var addIn = new ClaudeBridgeAddIn();
             addIn.Start();
-            Logger.AddMessage(new LogMessage("ClaudeBridge HTTP server started on port " + Port + " (TcpListener)"));
+            Logger.AddMessage(new LogMessage("ClaudeBridge HTTP server started on port " + addIn.Port +
+                " (TcpListener, pid " + System.Diagnostics.Process.GetCurrentProcess().Id + ")"));
         }
 
         public void Start()
         {
             _cts = new CancellationTokenSource();
-            _listener = new TcpListener(IPAddress.Loopback, Port);
-            _listener.Start();
+            BindFirstFreePort();
 
             // Process queued UI-thread actions on the Idle event
             UIEnvironment.Idle += OnIdle;
@@ -56,6 +56,8 @@ namespace ClaudeBridge
                 Name = "ClaudeBridge-Server"
             };
             _serverThread.Start();
+
+            StartRegistry();
         }
 
         public void Shutdown()
@@ -65,6 +67,7 @@ namespace ClaudeBridge
 
             try { _cts?.Cancel(); } catch { }
             try { _listener?.Stop(); } catch { }
+            RemoveInstanceFile();
             UIEnvironment.Idle -= OnIdle;
 
             Logger.AddMessage(new LogMessage("ClaudeBridge HTTP server stopped"));
@@ -259,7 +262,13 @@ namespace ClaudeBridge
                         // Geometry analysis of large imported parts can take minutes
                         int uiTimeout = path == "/station/object/parts" ? 300 : 30;
                         result = RunOnUIThread(() =>
-                            Route(path, method, body, query), uiTimeout);
+                        {
+                            // Requests run one at a time on the UI thread: the target controller
+                            // (query ?controller= or JSON body "controller") holds for this request only.
+                            _requestController = RequestedController(query, body);
+                            try { return Route(path, method, body, query); }
+                            finally { _requestController = null; }
+                        }, uiTimeout);
                     }
                     catch (Exception ex)
                     {
@@ -355,9 +364,11 @@ namespace ClaudeBridge
                         status = "ok",
                         server = "ClaudeBridge",
                         port = Port,
+                        pid = System.Diagnostics.Process.GetCurrentProcess().Id,
                         transport = "TcpListener",
                         stationOpen = station != null,
-                        stationName = station?.Name ?? "(none)"
+                        stationName = station?.Name ?? "(none)",
+                        instance = InstanceInfo()
                     };
 
                 // ── Station ───────────────────────────────────
@@ -382,6 +393,19 @@ namespace ClaudeBridge
                 case "/station/part/transform":
                     if (method != "POST") throw new Exception("POST required");
                     return TransformPart(body);
+                case "/station/attachments":  return GetAttachments(query);
+                case "/station/attach":
+                    if (method != "POST") throw new Exception("POST required");
+                    return AttachObject(body);
+                case "/station/detach":
+                    if (method != "POST") throw new Exception("POST required");
+                    return DetachObject(body);
+                case "/station/object/copy":
+                    if (method != "POST") throw new Exception("POST required");
+                    return CopyObject(body);
+                case "/station/object/move-to":
+                    if (method != "POST") throw new Exception("POST required");
+                    return MoveObjectTo(body);
                 case "/station/logic":        return GetStationLogic(query);
                 case "/station/logic/edit":
                     if (method != "POST") throw new Exception("POST required");
@@ -481,12 +505,38 @@ namespace ClaudeBridge
             return s;
         }
 
+        // Controller named by the current request (several controllers, one per robot); null = the first one.
+        private string _requestController;
+
+        private static string RequestedController(NameValueCollection query, string body)
+        {
+            var q = query?["controller"];
+            if (!string.IsNullOrWhiteSpace(q)) return q.Trim();
+            if (!string.IsNullOrEmpty(body) && body.TrimStart().StartsWith("{"))
+            {
+                try
+                {
+                    var c = (string)JObject.Parse(body)["controller"];
+                    if (!string.IsNullOrWhiteSpace(c)) return c.Trim();
+                }
+                catch { }
+            }
+            return null;
+        }
+
         private VirtualController GetController()
         {
             var station = GetActiveStation();
             if (station.VirtualControllers.Count == 0)
                 throw new Exception("No controller in station");
-            return station.VirtualControllers[0];
+            if (string.IsNullOrEmpty(_requestController))
+                return station.VirtualControllers[0];
+            foreach (VirtualController vc in station.VirtualControllers)
+                if (string.Equals(vc.Name, _requestController, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(vc.SystemId, _requestController, StringComparison.OrdinalIgnoreCase))
+                    return vc;
+            var names = string.Join(", ", station.VirtualControllers.Cast<VirtualController>().Select(v => v.Name));
+            throw new Exception("Controller '" + _requestController + "' not found in the station. Controllers: " + names);
         }
 
         private Controller ConnectToController()
@@ -1859,7 +1909,10 @@ namespace ClaudeBridge
             var info = FindControllerInfo();
             var host = info.IPAddress != null ? info.IPAddress.ToString() : "127.0.0.1";
             if (host.Contains(":")) host = "[" + host + "]";
-            int port = info.WebServicesPort > 0 ? info.WebServicesPort : 80;
+            // RWS port of THIS station's controller as discovered by the instance registry:
+            // with several RobotStudio open, port 80 (or a name-matched scan result) may belong to another one.
+            int port = KnownRwsPort(GetController().SystemId)
+                       ?? (info.WebServicesPort > 0 ? info.WebServicesPort : 80);
             bool loopback = info.IPAddress == null || IPAddress.IsLoopback(info.IPAddress);
 
             var path = "/rw/rapid/tasks/" + Uri.EscapeDataString(taskName)

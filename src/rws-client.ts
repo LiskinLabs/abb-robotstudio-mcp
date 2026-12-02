@@ -79,18 +79,30 @@ export class RwsError extends Error {
 
 // ── Auth & Session ──────────────────────────────────────────
 
-let _cookie = "";
-let _digestState: { realm: string; nonce: string; qop: string; opaque?: string; nc: number } | null = null;
-// RobotWare 7 virtual controllers ask for Basic auth (over HTTPS) instead of Digest.
-let _useBasic = false;
-// RobotWare 8 refuses POST bodies unless the content type carries the API version (v=2.0).
-let _useV2 = false;
+// Session state per controller URL: several controllers (one per robot) keep
+// their own cookies, Digest challenge and RobotWare 8 flags.
+type RwsSession = {
+  cookie: string;
+  digest: { realm: string; nonce: string; qop: string; opaque?: string; nc: number } | null;
+  // RobotWare 7 virtual controllers ask for Basic auth (over HTTPS) instead of Digest.
+  useBasic: boolean;
+  // RobotWare 8 refuses POST bodies unless the content type carries the API version (v=2.0).
+  useV2: boolean;
+};
+const _sessions = new Map<string, RwsSession>();
+
+function S(): RwsSession {
+  const key = getRwsUrl();
+  let s = _sessions.get(key);
+  if (!s) {
+    s = { cookie: "", digest: null, useBasic: false, useV2: false };
+    _sessions.set(key, s);
+  }
+  return s;
+}
 
 export function resetRwsSession(): void {
-  _cookie = "";
-  _digestState = null;
-  _useBasic = false;
-  _useV2 = false;
+  _sessions.delete(getRwsUrl());
 }
 
 // Basic sends the password in clear: allow it only over HTTPS or to a loopback host.
@@ -112,10 +124,11 @@ function rwsBasicAuth(): string {
 }
 
 function rwsDigestAuth(method: string, uri: string): string {
-  if (!_digestState) throw new Error("No digest challenge received");
-  const { realm, nonce, qop, opaque } = _digestState;
-  _digestState.nc++;
-  const nc = _digestState.nc.toString(16).padStart(8, "0");
+  const d = S().digest;
+  if (!d) throw new Error("No digest challenge received");
+  const { realm, nonce, qop, opaque } = d;
+  d.nc++;
+  const nc = d.nc.toString(16).padStart(8, "0");
   const cnonce = randomUUID().replace(/-/g, "");
 
   const ha1 = md5(`${RWS_USER}:${realm}:${RWS_PASS}`);
@@ -181,14 +194,14 @@ export async function rws(
   const headers: Record<string, string> = {
     Accept: "application/xhtml+xml;v=2.0",
   };
-  if (_useBasic) {
+  if (S().useBasic) {
     headers["Authorization"] = rwsBasicAuth();
-  } else if (_digestState) {
+  } else if (S().digest) {
     headers["Authorization"] = rwsDigestAuth(method, path);
   }
-  if (_cookie) headers["Cookie"] = _cookie;
+  if (S().cookie) headers["Cookie"] = S().cookie;
   if (body !== undefined && contentType) {
-    headers["Content-Type"] = _useV2 && !/v=2.0/.test(contentType) ? contentType + ";v=2.0" : contentType;
+    headers["Content-Type"] = S().useV2 && !/v=2.0/.test(contentType) ? contentType + ";v=2.0" : contentType;
   }
 
   const res = await rwsFetch(url, { method, headers, body: body ?? null });
@@ -200,16 +213,16 @@ export async function rws(
     if (!(c.includes("ABBCX") || c.includes("-http-session"))) continue;
     const pair = c.split(";")[0] ?? "";
     const key = pair.split("=")[0];
-    const kept = _cookie ? _cookie.split("; ").filter((p) => p.split("=")[0] !== key) : [];
-    _cookie = [...kept, pair].join("; ");
+    const kept = S().cookie ? S().cookie.split("; ").filter((p) => p.split("=")[0] !== key) : [];
+    S().cookie = [...kept, pair].join("; ");
   }
 
   // RobotWare 8: "Content type is not supported. Use ... ;v=2.0" (406, or 415 for a file PUT)
   // — remember and retry once
-  if ((res.status === 406 || res.status === 415) && body && contentType && !_useV2) {
+  if ((res.status === 406 || res.status === 415) && body && contentType && !S().useV2) {
     const text = await res.text().catch(() => "");
     if (/v=2.0/.test(text)) {
-      _useV2 = true;
+      S().useV2 = true;
       return rws(method, path, body, contentType);
     }
     throw new RwsError(`RWS ${method} ${path} → ${res.status}`, res.status, text);
@@ -224,7 +237,7 @@ export async function rws(
       basicAuthAllowed(url)
     ) {
       await res.text().catch(() => {});
-      _useBasic = true;
+      S().useBasic = true;
       return rws(method, path, body, contentType);
     }
     if (wwwAuth.toLowerCase().includes("digest")) {
@@ -232,7 +245,7 @@ export async function rws(
       if (challenge) {
         // Drain the 401 body so the connection can be reused
         await res.text().catch(() => {});
-        _digestState = { ...challenge, nc: 0 };
+        S().digest = { ...challenge, nc: 0 };
         // Retry with fresh digest
         return rws(method, path, body, contentType);
       }
