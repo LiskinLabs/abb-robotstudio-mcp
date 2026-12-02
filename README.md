@@ -1,12 +1,12 @@
 # ABB RobotStudio MCP Server — LiskinLabs Edition
 
-> **v3.1.0 (Safety-First & Hardened Edition)** — Advanced MCP server for ABB RobotStudio and ABB robot controllers with TcpListener transport, 85 MCP tools, AutoLoad, RAPID syntax validator, pre-simulation safety guards, and path-traversal protection.
+> **v3.1.0 (Safety-First & Hardened Edition)** — Advanced MCP server for ABB RobotStudio and ABB robot controllers with TcpListener transport, 92 MCP tools, AutoLoad, RAPID syntax validator, pre-simulation safety guards, and path-traversal protection.
 
 Model Context Protocol (MCP) server for ABB RobotStudio (desktop application) and ABB robot controllers (OmniCore / IRC5 / Virtual Controllers).
 
-Exposes **85 tools** across two transports:
+Exposes **92 tools** across two transports:
 
-- **`rs_*`** (53 tools) — RobotStudio SDK via TcpListener in-process Add-In. Inspect/edit stations, targets, paths, modules, variables, I/O signals, configs. Drive simulation with safety guards. Capture screenshots.
+- **`rs_*`** (60 tools) — RobotStudio SDK via TcpListener in-process Add-In. Inspect/edit stations, targets, paths, modules, variables, I/O signals, configs. Drive simulation with safety guards. Capture screenshots.
 - **`rws_*`** (32 tools) — Robot Web Services REST API direct to controller. Motors, program execution and program pointer, I/O signals, filesystem, mastership / RobotWare 8 control station write access, event log, runtime target controller switching.
 
 Tested with: **ABB RobotStudio 2026 (26.2) + Virtual Controller (RobotWare 7)** on Windows 11 x64.
@@ -95,11 +95,11 @@ curl http://localhost:58080/ping
 
 ---
 
-## 🛠️ Complete Tool Index (85 Tools)
+## 🛠️ Complete Tool Index (87 Tools)
 
 ### SDK Tools (`rs_*`) — 53 tools
-- **Connection & Status:** `rs_ping`, `rs_controller_status`, `rs_check_safety`
-- **Station Management:** `rs_get_station`, `rs_get_station_logic`, `rs_get_station_objects`, `rs_get_object_parts`, `rs_create_part_from_body`, `rs_remove_part_bodies`, `rs_set_part_frame`, `rs_create_solid_part`, `rs_modify_solid_part`, `rs_transform_part`, `rs_edit_station_logic`, `rs_get_smartcomponent_library`, `rs_list_config_signals`, `rs_create_config_signals`, `rs_save_station`, `rs_get_screenshot`
+- **Connection & Status:** `rs_ping`, `rs_list_instances`, `rs_select_instance`, `rs_controller_status`, `rs_check_safety`
+- **Station Management:** `rs_get_station`, `rs_get_station_logic`, `rs_get_station_objects`, `rs_get_object_parts`, `rs_create_part_from_body`, `rs_remove_part_bodies`, `rs_set_part_frame`, `rs_create_solid_part`, `rs_modify_solid_part`, `rs_transform_part`, `rs_get_attachments`, `rs_attach`, `rs_detach`, `rs_copy_object`, `rs_move_object_to`, `rs_edit_station_logic`, `rs_get_smartcomponent_library`, `rs_list_config_signals`, `rs_create_config_signals`, `rs_save_station`, `rs_get_screenshot`
 - **RAPID Management:** `rs_get_tasks`, `rs_get_modules`, `rs_read_module`, `rs_write_module`, `rs_validate_rapid`
 - **Variables & Data:** `rs_read_variable`, `rs_write_variable`, `rs_list_variables`
 - **I/O Signals:** `rs_get_io_signals`, `rs_read_io_signal`, `rs_write_io_signal`
@@ -122,6 +122,8 @@ curl http://localhost:58080/ping
 ## 🤖 Several controllers
 
 Every `rs_*` and `rws_*` tool (except `rs_ping` and `rws_set_controller_url`) takes an optional `controller` (the controller's name in the station). `rs_*` tools then work on that controller instead of the first one; `rws_*` tools call the RWS URL registered for that name with `rws_set_controller_url` (`name` + `url`) or the `ABB_RWS_CONTROLLERS` JSON env var. Each controller keeps its own RWS session.
+
+**Several RobotStudio open at once:** each add-in takes the first free port from 58080 and registers itself in `%LOCALAPPDATA%\ClaudeBridge\instances\<pid>.json` with its station and the real RWS port of each virtual controller (read from the PC SDK; the port changes at every start, and port 80 may belong to another RobotStudio). Every `rs_*` / `rws_*` tool takes an optional `instance` (station name, or port / pid when two instances show the same station); `rs_select_instance` sets it for the session, `rs_list_instances` lists them. With several instances and no choice, tools refuse instead of guessing. A URL set with `rws_set_controller_url` or a non-local `ABB_RWS_URL` still wins over the discovered port. See INSTALLATION.md.
 
 ---
 

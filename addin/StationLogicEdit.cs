@@ -54,6 +54,8 @@ namespace ClaudeBridge
             if (nameOrPath.Contains("/"))
             {
                 try { return LogicContainer(station, nameOrPath); } catch { }
+                // Path through any object type (e.g. "SC_Tool/Tool_Mech", a mechanism inside a SmartComponent).
+                try { return ResolveStationObject(station, nameOrPath); } catch { }
             }
             var queue = new Queue<ProjectObject>();
             queue.Enqueue(station);

@@ -11,6 +11,9 @@ export const BRIDGE_URL =
 
 // RWS — mutable via setRwsUrl() for virtual ↔ real controller switching
 let _rwsUrl = process.env.ABB_RWS_URL || "http://localhost:80";
+// true once rws_set_controller_url changed the default during this session: it then wins over
+// the RWS port discovered from the RobotStudio instance.
+let _rwsUrlSetAtRuntime = false;
 
 // Allowed RWS hosts — prevents SSRF to arbitrary internal/external hosts
 const ALLOWED_HOSTS = new Set([
@@ -32,10 +35,15 @@ export function runWithRwsUrl<T>(url: string, fn: () => T): T {
 // Controller name -> RWS URL (several controllers, one per robot).
 // Initial map from ABB_RWS_CONTROLLERS, a JSON object {"IRB460_110_240_1":"https://127.0.0.1:80"}.
 const _controllerUrls = new Map<string, string>();
+// Names registered with rws_set_controller_url during the session (they win over discovery);
+// names from ABB_RWS_CONTROLLERS are only used when discovery gives nothing for a local URL.
+const _runtimeNames = new Set<string>();
 
-export function setControllerUrl(name: string, url: string): string {
+export function setControllerUrl(name: string, url: string, runtime = true): string {
   const u = validateRwsUrl(url);
-  _controllerUrls.set(name.trim().toLowerCase(), u);
+  const key = name.trim().toLowerCase();
+  _controllerUrls.set(key, u);
+  if (runtime) _runtimeNames.add(key); else _runtimeNames.delete(key);
   return u;
 }
 
@@ -56,6 +64,33 @@ export function listControllerUrls(): Record<string, string> {
 
 export function setRwsUrl(url: string): void {
   _rwsUrl = validateRwsUrl(url);
+  _rwsUrlSetAtRuntime = true;
+}
+
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+function isLoopback(url: string): boolean {
+  try { return LOOPBACK.has(new URL(url).hostname.toLowerCase()); } catch { return false; }
+}
+
+/**
+ * RWS URL of one tool call. A local port is not stable (the first virtual controller started on the
+ * PC, whatever RobotStudio it belongs to, gets port 80), so the port discovered from the chosen
+ * RobotStudio instance wins over local URLs from the environment. Explicit choices win over discovery:
+ * URLs given with rws_set_controller_url during the session, and non-local URLs (real controller).
+ * `discovered` returns the instance's URL for the controller (undefined = no instance), or throws.
+ */
+export function chooseRwsUrl(controller: string | undefined, discovered: () => string | undefined): string {
+  if (controller) {
+    const key = controller.trim().toLowerCase();
+    const known = _controllerUrls.get(key);
+    if (known && (_runtimeNames.has(key) || !isLoopback(known))) return known;
+    let fromInstance: string | undefined;
+    try { fromInstance = discovered(); }
+    catch (e) { if (!known) throw e; }
+    return fromInstance ?? getControllerUrl(controller);
+  }
+  if (_rwsUrlSetAtRuntime || !isLoopback(_rwsUrl)) return _rwsUrl;
+  return discovered() ?? _rwsUrl;
 }
 
 function validateRwsUrl(url: string): string {
@@ -90,7 +125,7 @@ extraHosts.forEach(h => ALLOWED_HOSTS.add(h));
 if (process.env.ABB_RWS_CONTROLLERS) {
   try {
     for (const [name, url] of Object.entries(JSON.parse(process.env.ABB_RWS_CONTROLLERS) as Record<string, string>))
-      setControllerUrl(name, url);
+      setControllerUrl(name, url, false);
   } catch (e: any) {
     console.error("ABB_RWS_CONTROLLERS ignored: " + e.message);
   }

@@ -5,6 +5,12 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { BRIDGE_URL } from "./config.js";
+import { callInstance } from "./instances.js";
+
+// Add-in of the RobotStudio instance chosen for this call; ABB_BRIDGE_URL when no instance file exists.
+export function bridgeUrl(): string {
+  return callInstance()?.url ?? BRIDGE_URL;
+}
 
 // Controller targeted by the current tool call (station with several controllers).
 // The add-in reads it from the `controller` query parameter; absent = first controller.
@@ -48,7 +54,7 @@ export async function bridge<T = any>(
       const fullPath = target
         ? path + (path.includes("?") ? "&" : "?") + "controller=" + encodeURIComponent(target)
         : path;
-      const res = await fetch(`${BRIDGE_URL}${fullPath}`, {
+      const res = await fetch(`${bridgeUrl()}${fullPath}`, {
         method,
         headers: body ? { "Content-Type": "application/json" } : {},
         body: body ? JSON.stringify(body) : null,
@@ -67,7 +73,7 @@ export async function bridge<T = any>(
       }
       if (e.cause?.code === "ECONNREFUSED" || e.message?.includes("ECONNREFUSED")) {
         throw new Error(
-          `Cannot connect to ClaudeBridge at ${BRIDGE_URL}. Is RobotStudio running with the Add-In loaded?`
+          `Cannot connect to ClaudeBridge at ${bridgeUrl()}. Is RobotStudio running with the Add-In loaded?`
         );
       }
       // Only retry on transient fetch errors (not timeout, not connection refused)

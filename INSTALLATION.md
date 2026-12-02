@@ -147,13 +147,14 @@ Le serveur se règle par des variables d'environnement, déclarées dans la conf
 
 | Variable | Valeur recommandée | Rôle |
 |---|---|---|
-| `ABB_BRIDGE_URL` | `http://localhost:58080` | Adresse de l'add-in ClaudeBridge |
+| `ABB_BRIDGE_URL` | `http://localhost:58080` | Adresse de l'add-in ClaudeBridge, utilisée seulement si aucun RobotStudio n'est inscrit dans `%LOCALAPPDATA%\ClaudeBridge\instances` (ancien add-in) |
+| `ABB_ROBOTSTUDIO_INSTANCE` | *(facultatif)* | RobotStudio choisi au démarrage quand plusieurs sont ouverts : nom de la station, ou port / numéro de processus (voir « Plusieurs RobotStudio ») |
 | `ABB_RWS_URL` | `https://127.0.0.1:80` | Adresse des Robot Web Services du contrôleur virtuel |
 | `ABB_RWS_USER` | `Default User` | Utilisateur RWS (valeur d'usine d'ABB pour un contrôleur virtuel) |
 | `ABB_RWS_PASS` | `robotics` | Mot de passe RWS (valeur d'usine d'ABB, pas un secret) |
 | `ABB_RWS_ALLOWED_HOSTS` | *(facultatif)* | Hôtes RWS supplémentaires autorisés, séparés par des virgules |
 
-**Pourquoi `https` et non `http` pour `ABB_RWS_URL` ?** Le contrôleur virtuel de RobotStudio 2026 répond en HTTPS sur le port 80, avec un certificat auto-signé. Avec `http://`, il coupe la connexion et les outils `rws_*` répondent `fetch failed`. Le serveur accepte ce certificat **uniquement** pour `127.0.0.1`, `localhost` et `::1` ; toute autre adresse reste vérifiée normalement. Le port 80 est celui observé avec `Vrchost64` ; si les outils `rws_*` échouent, vérifiez le port réel (étape 6).
+**Pourquoi `https` et non `http` pour `ABB_RWS_URL` ?** Le contrôleur virtuel de RobotStudio 2026 répond en HTTPS sur le port 80, avec un certificat auto-signé. Avec `http://`, il coupe la connexion et les outils `rws_*` répondent `fetch failed`. Le serveur accepte ce certificat **uniquement** pour `127.0.0.1`, `localhost` et `::1` ; toute autre adresse reste vérifiée normalement. Avec l'add-in à jour, le port RWS réel de chaque contrôleur virtuel est découvert automatiquement et remplace une adresse locale de `ABB_RWS_URL` (voir « Plusieurs RobotStudio »). `ABB_RWS_URL` ne sert alors que si aucun RobotStudio n'est inscrit, ou pour un vrai contrôleur (adresse non locale).
 
 ### 5.1 Claude Desktop
 
@@ -206,8 +207,9 @@ L'installation est bonne quand `rs_ping` répond depuis Claude. Quatre contrôle
 
 1. **Dans RobotStudio.** Ouvrez une station. La page des Add-Ins ne signale plus d'incompatibilité, et la fenêtre *Sortie* affiche :
    ```
-   ClaudeBridge HTTP server started on port 58080 (TcpListener)
+   ClaudeBridge HTTP server started on port 58080 (TcpListener, pid 12345)
    ```
+   Un deuxième RobotStudio ouvert en même temps prend le port suivant (58081, etc.).
 
 2. **Dans un terminal, l'add-in :**
    ```powershell
@@ -219,12 +221,14 @@ L'installation est bonne quand `rs_ping` répond depuis Claude. Quatre contrôle
      "status": "ok",
      "server": "ClaudeBridge",
      "port": 58080,
+     "pid": 12345,
      "transport": "TcpListener",
      "stationOpen": true,
-     "stationName": "NomDeVotreStation"
+     "stationName": "NomDeVotreStation",
+     "instance": { "controllers": [ { "name": "...", "rwsPort": 5466, "rwsUrl": "https://127.0.0.1:5466" } ], "...": "..." }
    }
    ```
-   `stationOpen` vaut `false` tant qu'aucune station n'est ouverte.
+   `stationOpen` vaut `false` tant qu'aucune station n'est ouverte. `rwsPort` reste `null` quelques secondes, parfois quelques minutes, le temps que le contrôleur virtuel ouvre son port RWS.
 
 3. **Dans un terminal, le contrôleur virtuel.** Trouvez le processus qui sert le port 80 :
    ```powershell
@@ -247,24 +251,24 @@ Si les outils `rs_*` n'apparaissent pas dans Claude, passez au dépannage.
 
 ## 7. Les outils
 
-Le serveur expose **85 outils** : 53 outils `rs_*` (SDK RobotStudio via l'add-in) et 32 outils `rws_*` (Robot Web Services).
+Le serveur expose **87 outils** : 55 outils `rs_*` (SDK RobotStudio via l'add-in) et 32 outils `rws_*` (Robot Web Services).
 
 ### 7.1 Ce qui ne modifie rien
 
 | | Outils |
 |---|---|
-| **SDK (27)** | `rs_ping`, `rs_get_station`, `rs_get_station_logic`, `rs_get_station_objects`, `rs_get_object_parts`, `rs_get_tasks`, `rs_get_modules`, `rs_read_module`, `rs_read_variable`, `rs_list_variables`, `rs_get_execution_errors`, `rs_get_screenshot`, `rs_controller_status`, `rs_simulation_status`, `rs_get_paths`, `rs_get_path_targets`, `rs_read_config`, `rs_check_collisions`, `rs_get_position`, `rs_get_io_signals`, `rs_read_io_signal`, `rs_validate_rapid`, `rs_check_safety`, `rs_get_smartcomponent_library`, `rs_list_config_signals`, `rs_get_physics`, `rs_mechanism_joints` (sans `values`) |
+| **SDK (28)** | `rs_ping`, `rs_list_instances`, `rs_get_station`, `rs_get_station_logic`, `rs_get_station_objects`, `rs_get_object_parts`, `rs_get_tasks`, `rs_get_modules`, `rs_read_module`, `rs_read_variable`, `rs_list_variables`, `rs_get_execution_errors`, `rs_get_screenshot`, `rs_controller_status`, `rs_simulation_status`, `rs_get_paths`, `rs_get_path_targets`, `rs_read_config`, `rs_check_collisions`, `rs_get_position`, `rs_get_io_signals`, `rs_read_io_signal`, `rs_validate_rapid`, `rs_check_safety`, `rs_get_smartcomponent_library`, `rs_list_config_signals`, `rs_get_physics`, `rs_mechanism_joints` (sans `values`) |
 | **RWS (13)** | `rws_controller_status`, `rws_execution_state`, `rws_get_tasks`, `rws_get_modules`, `rws_read_module`, `rws_read_variable`, `rws_get_position`, `rws_get_io_signals`, `rws_read_io`, `rws_get_speed_override`, `rws_event_log`, `rws_list_files`, `rws_read_file` |
 
 ### 7.2 Ce qui modifie la station, le contrôleur ou la simulation
 
 | | Outils |
 |---|---|
-| **SDK (26)** | `rs_create_workobject`, `rs_delete_workobjects`, `rs_create_part_from_body`, `rs_remove_part_bodies`, `rs_set_part_frame`, `rs_create_solid_part`, `rs_modify_solid_part`, `rs_transform_part`, `rs_save_station`, `rs_write_module`, `rs_write_variable`, `rs_write_io_signal`, `rs_write_config`, `rs_create_path`, `rs_create_target`, `rs_start_simulation`, `rs_stop_simulation`, `rs_pause_simulation`, `rs_reset_simulation`, `rs_set_sim_speed`, `rs_edit_station_logic`, `rs_create_config_signals`, `rs_create_collision_set`, `rs_set_physics`, `rs_physics_settings` (avec arguments), `rs_create_mechanism` |
+| **SDK (31)** | `rs_select_instance` (choix pour la session, ne touche pas RobotStudio), `rs_create_workobject`, `rs_delete_workobjects`, `rs_create_part_from_body`, `rs_remove_part_bodies`, `rs_set_part_frame`, `rs_create_solid_part`, `rs_modify_solid_part`, `rs_transform_part`, `rs_attach`, `rs_detach`, `rs_copy_object`, `rs_move_object_to`, `rs_save_station`, `rs_write_module`, `rs_write_variable`, `rs_write_io_signal`, `rs_write_config`, `rs_create_path`, `rs_create_target`, `rs_start_simulation`, `rs_stop_simulation`, `rs_pause_simulation`, `rs_reset_simulation`, `rs_set_sim_speed`, `rs_edit_station_logic`, `rs_create_config_signals`, `rs_create_collision_set`, `rs_set_physics`, `rs_physics_settings` (avec arguments), `rs_create_mechanism` |
 | **RWS (19)** | `rws_set_controller_url`, `rws_set_motors`, `rws_start_program`, `rws_stop_program`, `rws_reset_pp`, `rws_set_pp_routine`, `rws_write_module`, `rws_load_module_from_file`, `rws_unload_module`, `rws_save_program`, `rws_load_program`, `rws_restart_controller`, `rws_write_variable`, `rws_write_io`, `rws_set_speed_override`, `rws_write_file`, `rws_request_mastership`, `rws_release_mastership`, `rws_create_signals` |
 
 Garde-fous à connaître :
-- Les outils qui modifient la géométrie de la station (`rs_create_part_from_body`, `rs_remove_part_bodies`, `rs_set_part_frame`, `rs_create_solid_part`, `rs_modify_solid_part`, `rs_transform_part`), ainsi que `rs_edit_station_logic`, `rs_create_collision_set`, `rs_set_physics`, `rs_physics_settings`, `rs_create_mechanism` et `rs_mechanism_joints` quand il change des limites ou des poses, `rs_create_workobject` et `rs_delete_workobjects`, forment **une seule étape d'annulation** (Ctrl+Z dans RobotStudio) et **n'enregistrent pas** la station. C'est à vous de faire Ctrl+S.
+- Les outils qui modifient la géométrie de la station (`rs_create_part_from_body`, `rs_remove_part_bodies`, `rs_set_part_frame`, `rs_create_solid_part`, `rs_modify_solid_part`, `rs_transform_part`, `rs_attach`, `rs_detach`, `rs_copy_object`, `rs_move_object_to`), ainsi que `rs_edit_station_logic`, `rs_create_collision_set`, `rs_set_physics`, `rs_physics_settings`, `rs_create_mechanism` et `rs_mechanism_joints` quand il change des limites ou des poses, `rs_create_workobject` et `rs_delete_workobjects`, forment **une seule étape d'annulation** (Ctrl+Z dans RobotStudio) et **n'enregistrent pas** la station. C'est à vous de faire Ctrl+S.
 - `rs_start_simulation` et `rws_start_program` refusent de démarrer s'ils détectent des erreurs RAPID dans le journal du contrôleur, sauf avec `force=true`. Cela ne remplace pas la prudence. `rws_start_program` refuse aussi quand les moteurs ne sont pas en marche ou qu'un programme tourne déjà ; il lit les 10 entrées les plus récentes du journal.
 - `rws_start_program` démarre au pointeur de programme courant : placez-le d'abord avec `rws_set_pp_routine` (comme « PP to Routine ») ou `rws_reset_pp` (PP au `main` de toutes les tâches). Par défaut il garde le mode de cycle du contrôleur (`cycle="asis"`, et non plus `forever`) ; utilisez `cycle="once"` pour un essai. Le programme continue après la réponse de l'outil ; `waitSeconds` (50 s au plus) attend la fin de l'exécution.
 - Sur un contrôleur virtuel de RobotStudio, le contrôleur est en arrêt de protection (*guard stop*) tant que la simulation de la station est arrêtée : le démarrage et la mise en marche des moteurs sont alors refusés (code `-1073445806`, refus lié à l'état du contrôleur). Démarrez la simulation, ou mettez les moteurs en marche depuis le Control Panel. Démarrer la simulation lance aussi RAPID selon le Simulation Setup (en général au `main`).
@@ -276,8 +280,29 @@ Garde-fous à connaître :
 
 Tous les outils `rs_*` et `rws_*`, sauf `rs_ping` et `rws_set_controller_url`, acceptent un paramètre facultatif `controller` : le nom du contrôleur dans la station (par exemple `IRB460_110_240_2`).
 - Outils `rs_*` : l'add-in travaille sur ce contrôleur. Sans `controller`, il prend le premier contrôleur de la station, comme avant.
-- Outils `rws_*` : l'appel part vers l'adresse RWS enregistrée pour ce nom. On l'enregistre avec `rws_set_controller_url` (`name` + `url`), ou au démarrage avec la variable `ABB_RWS_CONTROLLERS`, un objet JSON `{"IRB460_110_240_1":"https://127.0.0.1:80","IRB460_110_240_2":"https://127.0.0.1:<port>"}`. Sans `controller`, l'adresse par défaut s'applique. Chaque contrôleur garde sa propre session RWS (cookies, authentification). `rws_set_controller_url` sans `url` liste les adresses enregistrées.
+- Outils `rws_*` : l'appel part vers l'adresse RWS de ce contrôleur, découverte automatiquement (voir « Plusieurs RobotStudio ») ou enregistrée pour ce nom. On l'enregistre avec `rws_set_controller_url` (`name` + `url`), ou au démarrage avec la variable `ABB_RWS_CONTROLLERS`, un objet JSON `{"IRB460_110_240_1":"https://127.0.0.1:80","IRB460_110_240_2":"https://127.0.0.1:<port>"}`. Sans `controller`, l'adresse par défaut s'applique. Chaque contrôleur garde sa propre session RWS (cookies, authentification). `rws_set_controller_url` sans `url` liste les adresses enregistrées et celles découvertes dans le RobotStudio choisi.
 - La vérification de sécurité de `rs_start_simulation` ne lit que le journal du contrôleur demandé (le premier par défaut).
+
+### Plusieurs RobotStudio ouverts en même temps
+
+Chaque RobotStudio charge son propre add-in. Celui-ci prend le premier port libre à partir de 58080 (58080 à 58099) et s'inscrit dans `%LOCALAPPDATA%\ClaudeBridge\instances\<pid>.json` : port, nom de la station, et pour chaque contrôleur virtuel son port RWS réel, lu dans le SDK. Le fichier est réécrit toutes les 5 secondes et supprimé à la fermeture de RobotStudio ; un fichier d'un RobotStudio disparu est ignoré.
+
+**Pourquoi le port RWS est découvert :** il change à chaque démarrage. Le premier contrôleur virtuel lancé sur le PC, quel que soit son RobotStudio, prend le port 80 ; les suivants prennent d'autres ports (par exemple 5466, 9403). Une adresse figée sur le port 80 peut donc viser le contrôleur d'une autre station.
+
+Choix du RobotStudio pour un appel :
+1. le paramètre `instance` de l'outil (tous les outils `rs_*` et `rws_*` l'acceptent) ;
+2. sinon, le RobotStudio choisi avec `rs_select_instance` pour la session (ou `ABB_ROBOTSTUDIO_INSTANCE` au démarrage) ;
+3. sinon, le seul RobotStudio ouvert.
+
+Avec plusieurs RobotStudio et aucun choix, l'outil **refuse** au lieu de deviner. Un RobotStudio se désigne par le **nom de sa station** ; si deux RobotStudio ont une station du même nom, par son **port** (`58081`) ou son **numéro de processus** (`pid 12345`). `rs_list_instances` les liste, avec leurs contrôleurs et leurs adresses RWS.
+
+Adresse RWS d'un appel `rws_*`, par ordre de priorité :
+1. une adresse donnée par `rws_set_controller_url` pendant la session (avec ou sans `name`) ;
+2. une adresse non locale de `ABB_RWS_URL` ou `ABB_RWS_CONTROLLERS` (vrai contrôleur) ;
+3. le port découvert pour ce contrôleur dans le RobotStudio choisi (le premier contrôleur sans `controller`) ;
+4. sinon, `ABB_RWS_URL` / `ABB_RWS_CONTROLLERS`.
+
+Les outils `rs_*` utilisent la même adresse pour leurs contrôles RWS (vérification de sécurité de `rs_start_simulation`).
 
 ### 7.3 Exemples de demandes
 

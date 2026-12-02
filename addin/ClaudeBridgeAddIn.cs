@@ -26,7 +26,7 @@ namespace ClaudeBridge
     {
         private TcpListener _listener;
         private CancellationTokenSource _cts;
-        private const int Port = 58080;
+        private int Port => _port;
         private static readonly Queue<Action> _uiQueue = new Queue<Action>();
         private Thread _serverThread;
         private bool _shuttingDown;
@@ -37,14 +37,14 @@ namespace ClaudeBridge
         {
             var addIn = new ClaudeBridgeAddIn();
             addIn.Start();
-            Logger.AddMessage(new LogMessage("ClaudeBridge HTTP server started on port " + Port + " (TcpListener)"));
+            Logger.AddMessage(new LogMessage("ClaudeBridge HTTP server started on port " + addIn.Port +
+                " (TcpListener, pid " + System.Diagnostics.Process.GetCurrentProcess().Id + ")"));
         }
 
         public void Start()
         {
             _cts = new CancellationTokenSource();
-            _listener = new TcpListener(IPAddress.Loopback, Port);
-            _listener.Start();
+            BindFirstFreePort();
 
             // Process queued UI-thread actions on the Idle event
             UIEnvironment.Idle += OnIdle;
@@ -56,6 +56,8 @@ namespace ClaudeBridge
                 Name = "ClaudeBridge-Server"
             };
             _serverThread.Start();
+
+            StartRegistry();
         }
 
         public void Shutdown()
@@ -65,6 +67,7 @@ namespace ClaudeBridge
 
             try { _cts?.Cancel(); } catch { }
             try { _listener?.Stop(); } catch { }
+            RemoveInstanceFile();
             UIEnvironment.Idle -= OnIdle;
 
             Logger.AddMessage(new LogMessage("ClaudeBridge HTTP server stopped"));
@@ -361,9 +364,11 @@ namespace ClaudeBridge
                         status = "ok",
                         server = "ClaudeBridge",
                         port = Port,
+                        pid = System.Diagnostics.Process.GetCurrentProcess().Id,
                         transport = "TcpListener",
                         stationOpen = station != null,
-                        stationName = station?.Name ?? "(none)"
+                        stationName = station?.Name ?? "(none)",
+                        instance = InstanceInfo()
                     };
 
                 // ── Station ───────────────────────────────────
@@ -388,6 +393,19 @@ namespace ClaudeBridge
                 case "/station/part/transform":
                     if (method != "POST") throw new Exception("POST required");
                     return TransformPart(body);
+                case "/station/attachments":  return GetAttachments(query);
+                case "/station/attach":
+                    if (method != "POST") throw new Exception("POST required");
+                    return AttachObject(body);
+                case "/station/detach":
+                    if (method != "POST") throw new Exception("POST required");
+                    return DetachObject(body);
+                case "/station/object/copy":
+                    if (method != "POST") throw new Exception("POST required");
+                    return CopyObject(body);
+                case "/station/object/move-to":
+                    if (method != "POST") throw new Exception("POST required");
+                    return MoveObjectTo(body);
                 case "/station/logic":        return GetStationLogic(query);
                 case "/station/logic/edit":
                     if (method != "POST") throw new Exception("POST required");
@@ -1944,11 +1962,16 @@ namespace ClaudeBridge
                         step = "RWS";
                         try
                         {
-                            using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) })
+                            // RWS port of THIS station's controller: port 80 may belong to another RobotStudio.
+                            var rwsPort = KnownRwsPort(GetController().SystemId)
+                                ?? throw new Exception("RWS port of the controller not known yet");
+                            // Virtual controller: HTTPS with a self-signed certificate, on loopback only.
+                            using (var handler = new HttpClientHandler { ServerCertificateCustomValidationCallback = (m, c, ch, e) => true })
+                            using (var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) })
                             {
                                 var auth = Convert.ToBase64String(Encoding.ASCII.GetBytes("Default User:robotics"));
                                 http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", auth);
-                                var rwsUrl = "http://localhost:80/rw/rapid/tasks/" + Uri.EscapeDataString(taskName ?? "T_ROB1")
+                                var rwsUrl = "https://127.0.0.1:" + rwsPort + "/rw/rapid/tasks/" + Uri.EscapeDataString(taskName ?? "T_ROB1")
                                     + "/modules/" + Uri.EscapeDataString(moduleName) + "/text";
                                 var resp = http.GetAsync(rwsUrl).Result;
                                 if (resp.IsSuccessStatusCode)

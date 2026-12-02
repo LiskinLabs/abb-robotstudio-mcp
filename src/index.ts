@@ -12,8 +12,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { BRIDGE_URL, getRwsUrl, setRwsUrl, LARGE_MODULE_THRESHOLD, runWithRwsUrl, setControllerUrl, getControllerUrl, listControllerUrls } from "./config.js";
-import { bridge, runWithController } from "./bridge-client.js";
+import { BRIDGE_URL, getRwsUrl, setRwsUrl, LARGE_MODULE_THRESHOLD, runWithRwsUrl, setControllerUrl, listControllerUrls, chooseRwsUrl } from "./config.js";
+import { bridge, bridgeUrl, runWithController } from "./bridge-client.js";
+import { type Instance, listInstances, resolveInstance, runWithInstance, instanceRwsUrl, selectInstance, selectedInstance, pendingSelection } from "./instances.js";
 import {
   rws, rwsExtract, rwsExtractAll, rwsPostForm,
   resetRwsSession, withWriteAccess, withRapidWriteAccess, rwsPostAction, RwsError,
@@ -113,34 +114,100 @@ const server = new McpServer({
   version: "3.0.0",
 });
 
-// ── Several controllers (one per robot) ─────────────────────
-// Every rs_* and rws_* tool gets an optional `controller` (the controller's name in the station).
-// rs_*: the add-in works on that controller instead of the first one.
-// rws_*: the call goes to the URL registered for that name (rws_set_controller_url name + url).
+// ── Several controllers (one per robot), several RobotStudio instances ──
+// Every rs_* and rws_* tool gets an optional `controller` (the controller's name in the station)
+// and an optional `instance` (the RobotStudio to work on, see instances.ts).
+// rs_*: the call goes to the add-in of that RobotStudio, which works on that controller
+//       instead of the first one.
+// rws_*: the call goes to the RWS URL of that controller (chooseRwsUrl: URL set during the session,
+//       else the port discovered in that RobotStudio, else ABB_RWS_URL / ABB_RWS_CONTROLLERS).
 const CONTROLLER_PARAM = z.string().optional().describe(
-  "Controller name (station with several controllers, one per robot). Absent: rs_* tools use the first controller of the station, rws_* tools the current RWS URL.");
+  "Controller name (station with several controllers, one per robot). Absent: the first controller of the station.");
+const INSTANCE_PARAM = z.string().optional().describe(
+  "RobotStudio instance (several RobotStudio open): station name, or port / pid when two instances show the same station (see rs_list_instances). Absent: the instance chosen with rs_select_instance, or the only one open.");
+const NO_WRAP = new Set(["rws_set_controller_url", "rs_list_instances", "rs_select_instance"]);
 {
   const origTool = (server.tool as any).bind(server);
   (server as any).tool = (name: string, ...rest: any[]) => {
-    if (!/^(rs|rws)_/.test(name) || name === "rws_set_controller_url" || name === "rs_ping")
+    if (!/^(rs|rws)_/.test(name) || NO_WRAP.has(name))
       return origTool(name, ...rest);
     const cb = rest[rest.length - 1];
     let shapeIdx = rest.findIndex((a, i) => i < rest.length - 1 && a && typeof a === "object" && !Array.isArray(a));
     if (shapeIdx < 0) { rest.splice(rest.length - 1, 0, {}); shapeIdx = rest.length - 2; }
     const shape = rest[shapeIdx];
-    if (!("controller" in shape)) rest[shapeIdx] = { ...shape, controller: CONTROLLER_PARAM };
+    const added: Record<string, any> = { instance: INSTANCE_PARAM };
+    if (!("controller" in shape) && name !== "rs_ping") added.controller = CONTROLLER_PARAM;
+    rest[shapeIdx] = { ...shape, ...added };
     rest[rest.length - 1] = (args: any, extra: any) => {
       const target: string | undefined = args?.controller;
-      if (name.startsWith("rws_") && target) {
-        let url: string;
-        try { url = getControllerUrl(target); } catch (e: any) { return err(e); }
-        return runWithRwsUrl(url, () => cb(args, extra));
+      // Instance resolution may fail (several RobotStudio, none chosen). rs_* need it; rws_* only
+      // when their URL comes from discovery (not for a real controller or a URL set by hand).
+      let inst: Instance | null = null;
+      let instErr: any = null;
+      try { inst = resolveInstance(args?.instance); } catch (e) { instErr = e; }
+      if (name.startsWith("rs_") && instErr) return err(instErr);
+      let url: string | undefined;
+      try {
+        url = chooseRwsUrl(target, () => {
+          if (instErr) throw instErr;
+          return inst ? instanceRwsUrl(inst, target) : undefined;
+        });
+      } catch (e: any) {
+        if (name.startsWith("rws_")) return err(e);
+        // rs_* tools only use RWS for side checks (simulation safety guard): leave the default URL
       }
-      return runWithController(target, () => cb(args, extra));
+      const run = () => runWithController(target, () => cb(args, extra));
+      return runWithInstance(inst, () => url ? runWithRwsUrl(url, run) : run());
     };
     return origTool(name, ...rest);
   };
 }
+
+// ── RobotStudio instances ────────────────────────────────────
+
+server.tool("rs_list_instances", "List the RobotStudio instances running the ClaudeBridge add-in on this PC: station name, add-in port, process id, controllers with their RWS URL, whether each answers, and which one is selected.",
+  {},
+  async () => { try {
+    const all = listInstances();
+    let sel: Instance | null = null;
+    let selErr: string | undefined;
+    try { sel = selectedInstance(all); } catch (e: any) { selErr = e.message; }
+    const rows = await Promise.all(all.map(async (i) => {
+      let responding = false;
+      try {
+        const r = await fetch(`${i.url}/ping`, { signal: AbortSignal.timeout(2000) });
+        responding = ((await r.json()) as any)?.pid === i.pid;
+      } catch { /* busy or gone */ }
+      return {
+        stationName: i.stationName, port: i.port, pid: i.pid, url: i.url, responding,
+        selected: !!sel && sel.pid === i.pid && sel.port === i.port,
+        controllers: i.controllers.map(c => ({ name: c.name, rwsUrl: c.rwsUrl ?? "(port not known yet)" })),
+      };
+    }));
+    return ok({
+      instances: rows,
+      ...(selErr ? { selectionError: selErr } : {}),
+      ...(pendingSelection() ? { pendingSelection: pendingSelection() } : {}),
+      note: all.length > 1 && !sel ? "Several instances: choose one with rs_select_instance." : undefined,
+    });
+  } catch (e: any) { return err(e); } }
+);
+
+server.tool("rs_select_instance", "Choose the RobotStudio instance that rs_* and rws_* tools work on for the rest of this session (when several RobotStudio are open). Designate it by station name; when two instances show the same station, by port or pid (see rs_list_instances). clear=true forgets the choice.",
+  {
+    instance: z.string().optional().describe("Station name, or add-in port, or pid"),
+    clear: z.boolean().optional().describe("Forget the current choice"),
+  },
+  async ({ instance, clear }) => { try {
+    if (clear) { selectInstance(null); return ok({ selected: null }); }
+    if (!instance) return ok({ selected: selectedInstance(), pendingSelection: pendingSelection() });
+    const inst = selectInstance(instance)!;
+    return ok({
+      selected: { stationName: inst.stationName, port: inst.port, pid: inst.pid, url: inst.url },
+      controllers: inst.controllers.map(c => ({ name: c.name, rwsUrl: c.rwsUrl ?? "(port not known yet)" })),
+    });
+  } catch (e: any) { return err(e); } }
+);
 
 // ═══════════════════════════════════════════════════════════════
 // ██  SDK TOOLS (rs_*) — RobotStudio via Add-In                ██
@@ -150,7 +217,7 @@ server.tool("rs_ping", "Check if RobotStudio ClaudeBridge Add-In is running and 
   async () => { try {
     return ok(await bridge("/ping", "GET", undefined, 5000));
   } catch (e: any) {
-    return err(new Error(`Cannot connect to ClaudeBridge at ${BRIDGE_URL}. Is RobotStudio running?`));
+    return err(new Error(`Cannot connect to ClaudeBridge at ${bridgeUrl()}. Is RobotStudio running?`));
   }}
 );
 
@@ -312,6 +379,61 @@ server.tool("rs_transform_part", "MODIFIES THE STATION. Move a whole Part rigidl
   },
   async (args) => { try {
     return ok(await bridge("/station/part/transform", "POST", args, 60000));
+  } catch (e: any) { return err(e); } }
+);
+
+// ── Attachments, copy and move of station objects ───────────────────────────
+
+server.tool("rs_get_attachments", "List the station attachments (what is attached to what: a tool to a robot flange, a Part to another Part...). For each one: parent and child paths and types, the offset of the child in the parent frame (mm, Euler ZYX degrees) and the child's global pose. Read-only.",
+  { filter: z.string().optional().describe("Keep only attachments whose parent or child path contains this text (case-insensitive)") },
+  async ({ filter }) => { try {
+    return ok(await bridge(`/station/attachments${filter ? `?filter=${encodeURIComponent(filter)}` : ""}`));
+  } catch (e: any) { return err(e); } }
+);
+
+server.tool("rs_attach", "MODIFIES THE STATION. Attach an object (Part, mechanism, SmartComponent...) to a parent: a robot or mechanism (attached to its flange) or an object that accepts children (Part, SmartComponent). mount=false (default) keeps the child where it is; mount=true moves it onto the parent/flange with the given offset. An object already attached elsewhere is refused unless replace=true. Objects are given by unique name or path 'A/B/C'. One undo step (Ctrl+Z). Does not save the station.",
+  {
+    child: z.string().min(1).describe("Object to attach: unique name or path 'Parent/Child'"),
+    parent: z.string().min(1).describe("Parent: robot/mechanism (flange), Part or SmartComponent; unique name or path"),
+    mount: z.boolean().optional().describe("true = move the child onto the parent with offset; false (default) = keep its place"),
+    offset: z.object({
+      position: z.array(z.number()).length(3).optional().describe("[x,y,z] mm in the parent/flange frame"),
+      eulerZYX_deg: z.array(z.number()).length(3).optional().describe("[rx,ry,rz] degrees"),
+    }).optional().describe("Used with mount=true (default: identity). Expressed in the FLANGE frame for a robot/mechanism parent, which is NOT the frame of the offset reported by rs_get_attachments (that one is relative to the link, e.g. Link6). To copy another robot's attachment, try once and compare the reported offset, or derive the flange offset from it."),
+    flange: z.number().int().min(0).optional().describe("Flange index when the parent is a mechanism (default 0)"),
+    replace: z.boolean().optional().describe("Detach the child from its current parent first (default false)"),
+  },
+  async (args) => { try {
+    return ok(await bridge("/station/attach", "POST", args, 60000));
+  } catch (e: any) { return err(e); } }
+);
+
+server.tool("rs_detach", "MODIFIES THE STATION. Detach an object from the parent it is attached to (robot flange, Part, SmartComponent). The object stays where it is. One undo step (Ctrl+Z). Does not save the station.",
+  { child: z.string().min(1).describe("Attached object: unique name or path 'Parent/Child'") },
+  async (args) => { try {
+    return ok(await bridge("/station/detach", "POST", args, 60000));
+  } catch (e: any) { return err(e); } }
+);
+
+server.tool("rs_copy_object", "MODIFIES THE STATION. Copy a station object (Part, mechanism, SmartComponent, group) with its children under a new name, into the station root or another container, at the same global place (plus an optional translation). The copy is not attached to anything (use rs_attach). One undo step (Ctrl+Z). Does not save the station.",
+  {
+    source: z.string().min(1).describe("Object to copy: unique name or path 'Parent/Child'"),
+    name: z.string().min(1).describe("Name of the copy (must not exist in the target container)"),
+    parent: z.string().optional().describe("Target container path; empty or omitted = station root"),
+    translate: z.array(z.number()).length(3).optional().describe("[dx,dy,dz] in mm applied to the copy"),
+  },
+  async (args) => { try {
+    return ok(await bridge("/station/object/copy", "POST", args, 120000));
+  } catch (e: any) { return err(e); } }
+);
+
+server.tool("rs_move_object_to", "MODIFIES THE STATION. Move a station object to another container in the station tree (for example out of a SmartComponent to the station root), keeping its global place. Reports whether its attachment survived the move. One undo step (Ctrl+Z). Does not save the station.",
+  {
+    name: z.string().min(1).describe("Object to move: unique name or path 'Parent/Child'"),
+    parent: z.string().optional().describe("New container path; empty or omitted = station root"),
+  },
+  async (args) => { try {
+    return ok(await bridge("/station/object/move-to", "POST", args, 60000));
   } catch (e: any) { return err(e); } }
 );
 
@@ -761,7 +883,14 @@ server.tool("rws_set_controller_url", "Switch the RWS target controller at runti
     name: z.string().optional().describe("Controller name to register this URL for (e.g. IRB460_110_240_2); absent = change the default URL"),
   },
   async ({ url, name }) => { try {
-    if (!url) return ok({ default: getRwsUrl(), controllers: listControllerUrls() });
+    if (!url) {
+      let discovered: Record<string, string | null> | string | undefined;
+      try {
+        const inst = resolveInstance();
+        if (inst) discovered = Object.fromEntries(inst.controllers.map(c => [c.name, c.rwsUrl]));
+      } catch (e: any) { discovered = e.message; }
+      return ok({ default: getRwsUrl(), controllers: listControllerUrls(), discoveredInSelectedRobotStudio: discovered });
+    }
     if (name) {
       const u = setControllerUrl(name, url);
       return ok({ controller: name, url: u, controllers: listControllerUrls() });
@@ -1357,10 +1486,10 @@ async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("ABB RobotStudio MCP Server v3.0.0 (Safety-First Edition)");
-  console.error("  SDK Bridge: " + BRIDGE_URL + " (TcpListener, no admin rights)");
+  console.error("  SDK Bridge: RobotStudio instances found in %LOCALAPPDATA%\\ClaudeBridge\\instances (fallback " + BRIDGE_URL + ")");
   console.error("  RWS:        " + getRwsUrl() + " (runtime-switchable via rws_set_controller_url)");
   console.error("  Safety:     RAPID validation + pre-simulation error guard");
-  console.error("  Tools:      rs_* (53) + rws_* (32) = 85 total");
+  console.error("  Tools:      rs_* (55) + rws_* (32) = 87 total");
   console.error("  RULES:      NEVER run simulation if RAPID errors exist");
 }
 
