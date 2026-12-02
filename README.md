@@ -95,9 +95,9 @@ curl http://localhost:58080/ping
 
 ---
 
-## 🛠️ Complete Tool Index (87 Tools)
+## 🛠️ Complete Tool Index (89 Tools)
 
-### SDK Tools (`rs_*`) — 53 tools
+### SDK Tools (`rs_*`) — 55 tools
 - **Connection & Status:** `rs_ping`, `rs_list_instances`, `rs_select_instance`, `rs_controller_status`, `rs_check_safety`
 - **Station Management:** `rs_get_station`, `rs_get_station_logic`, `rs_get_station_objects`, `rs_get_object_parts`, `rs_create_part_from_body`, `rs_remove_part_bodies`, `rs_set_part_frame`, `rs_create_solid_part`, `rs_modify_solid_part`, `rs_transform_part`, `rs_get_attachments`, `rs_attach`, `rs_detach`, `rs_copy_object`, `rs_move_object_to`, `rs_edit_station_logic`, `rs_get_smartcomponent_library`, `rs_list_config_signals`, `rs_create_config_signals`, `rs_save_station`, `rs_get_screenshot`
 - **RAPID Management:** `rs_get_tasks`, `rs_get_modules`, `rs_read_module`, `rs_write_module`, `rs_validate_rapid`
@@ -107,7 +107,8 @@ curl http://localhost:58080/ping
 - **Motion & Targets:** `rs_get_position`, `rs_get_paths`, `rs_get_path_targets`, `rs_create_path`, `rs_create_target`
 - **Diagnostics & Config:** `rs_get_execution_errors`, `rs_read_config`, `rs_write_config`
 - **Physics & Mechanisms:** `rs_get_physics`, `rs_set_physics`, `rs_physics_settings`, `rs_create_mechanism`, `rs_mechanism_joints`
-- **Work Objects:** `rs_create_workobject`, `rs_delete_workobjects`
+- **Work Objects:** `rs_create_workobject`, `rs_delete_workobjects`
+- **Reachability:** `rs_check_reach`, `rs_scan_reach` (see below)
 
 ### RWS Tools (`rws_*`) — 32 tools
 - **Controller & Target:** `rws_set_controller_url`, `rws_controller_status`, `rws_restart_controller`
@@ -116,6 +117,19 @@ curl http://localhost:58080/ping
 - **Variables & I/O:** `rws_read_variable`, `rws_write_variable`, `rws_get_position`, `rws_get_io_signals`, `rws_read_io`, `rws_write_io`, `rws_create_signals`
 - **Filesystem & Logs:** `rws_list_files`, `rws_read_file`, `rws_write_file`, `rws_event_log`
 - **Mastership:** `rws_request_mastership`, `rws_release_mastership`
+
+---
+
+## 📐 Reachability without running RAPID
+
+`rs_check_reach` and `rs_scan_reach` answer "can the robot get there?" from the robot model loaded in the station: inverse kinematics of the mechanism, then every axis checked against its limits, including limits that depend on the other axes (axis 2 / axis 3 of a palletizer such as the IRB 460). Nothing moves and no RAPID runs.
+
+- **Inputs:** RAPID robtarget positions (x, y, z in mm in the work object, orientation `q` = q1..q4). `tool` is a tooldata name read live on the controller by RWS (e.g. `"tool1"`, task-global data; give `module` for LOCAL data) or its tframe `{trans, rot}`; `wobj` likewise (default `wobj0`). Robot-held tools and fixed work objects only.
+- **`rs_check_reach`:** per point, `reachable`, the axis values (degrees), `closestLimit` (axis, margin, limits) or the `reason` it is not reachable (no IK solution, axis outside its limit, ...).
+- **`rs_scan_reach`:** for each `{x, y}`, Z from `zMin` to `zMax` by `step` (default 10 mm), boundaries refined to `tolerance` (default 1 mm). Returns `reachableIntervals`, `zMaxReachable`, the axis values and closest limit at zMax, and why zMax + tolerance fails. Typical use: the highest layer a palletizer can stack at a pallet position, with the program's real tool and orientation. Gaps narrower than `step` can be missed; at most 20 000 IK evaluations per call.
+- **Limits:** this is RobotStudio's kinematic model, not the controller's path planner: confirm critical points in simulation (error 50050 "Position outside reach"). Configuration data (`confdata`) is not imposed: any configuration that reaches the point counts. The response gives `kinematicsFrame` (frame the IK works in, found by comparing forward kinematics with the flange) and the static `jointLimits`.
+
+Example: `rs_scan_reach` with `tool: "tool1"`, `q: [0,0,1,0]`, `positions: [{x: 1840, y: 0}, {x: 2080, y: 0}]`, `zMin: 0`, `zMax: 2000`.
 
 ---
 

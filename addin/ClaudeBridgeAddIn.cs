@@ -260,7 +260,7 @@ namespace ClaudeBridge
                     try
                     {
                         // Geometry analysis of large imported parts can take minutes
-                        int uiTimeout = path == "/station/object/parts" ? 300 : 30;
+                        int uiTimeout = path == "/station/object/parts" ? 300 : path == "/robot/reach" ? 120 : 30;
                         result = RunOnUIThread(() =>
                         {
                             // Requests run one at a time on the UI thread: the target controller
@@ -464,6 +464,9 @@ namespace ClaudeBridge
 
                 // ── Position ──────────────────────────────────
                 case "/robot/position":       return GetRobotPosition();
+                case "/robot/reach":
+                    if (method != "POST") throw new Exception("POST required");
+                    return CheckReach(body);
 
                 // ── I/O ───────────────────────────────────────
                 case "/io/signals":           return GetIOSignals();
