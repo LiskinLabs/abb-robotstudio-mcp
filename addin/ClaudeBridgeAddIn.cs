@@ -22,11 +22,11 @@ using VirtualController = ABB.Robotics.RobotStudio.Stations.VirtualController;
 
 namespace ClaudeBridge
 {
-    public class ClaudeBridgeAddIn
+    public partial class ClaudeBridgeAddIn
     {
         private TcpListener _listener;
         private CancellationTokenSource _cts;
-        private const int Port = 58080;
+        private int Port => _port;
         private static readonly Queue<Action> _uiQueue = new Queue<Action>();
         private Thread _serverThread;
         private bool _shuttingDown;
@@ -37,14 +37,14 @@ namespace ClaudeBridge
         {
             var addIn = new ClaudeBridgeAddIn();
             addIn.Start();
-            Logger.AddMessage(new LogMessage("ClaudeBridge HTTP server started on port " + Port + " (TcpListener)"));
+            Logger.AddMessage(new LogMessage("ClaudeBridge HTTP server started on port " + addIn.Port +
+                " (TcpListener, pid " + System.Diagnostics.Process.GetCurrentProcess().Id + ")"));
         }
 
         public void Start()
         {
             _cts = new CancellationTokenSource();
-            _listener = new TcpListener(IPAddress.Loopback, Port);
-            _listener.Start();
+            BindFirstFreePort();
 
             // Process queued UI-thread actions on the Idle event
             UIEnvironment.Idle += OnIdle;
@@ -56,6 +56,8 @@ namespace ClaudeBridge
                 Name = "ClaudeBridge-Server"
             };
             _serverThread.Start();
+
+            StartRegistry();
         }
 
         public void Shutdown()
@@ -65,6 +67,7 @@ namespace ClaudeBridge
 
             try { _cts?.Cancel(); } catch { }
             try { _listener?.Stop(); } catch { }
+            RemoveInstanceFile();
             UIEnvironment.Idle -= OnIdle;
 
             Logger.AddMessage(new LogMessage("ClaudeBridge HTTP server stopped"));
@@ -259,7 +262,13 @@ namespace ClaudeBridge
                         // Geometry analysis of large imported parts can take minutes
                         int uiTimeout = path == "/station/object/parts" ? 300 : 30;
                         result = RunOnUIThread(() =>
-                            Route(path, method, body, query), uiTimeout);
+                        {
+                            // Requests run one at a time on the UI thread: the target controller
+                            // (query ?controller= or JSON body "controller") holds for this request only.
+                            _requestController = RequestedController(query, body);
+                            try { return Route(path, method, body, query); }
+                            finally { _requestController = null; }
+                        }, uiTimeout);
                     }
                     catch (Exception ex)
                     {
@@ -355,9 +364,11 @@ namespace ClaudeBridge
                         status = "ok",
                         server = "ClaudeBridge",
                         port = Port,
+                        pid = System.Diagnostics.Process.GetCurrentProcess().Id,
                         transport = "TcpListener",
                         stationOpen = station != null,
-                        stationName = station?.Name ?? "(none)"
+                        stationName = station?.Name ?? "(none)",
+                        instance = InstanceInfo()
                     };
 
                 // ── Station ───────────────────────────────────
@@ -370,7 +381,56 @@ namespace ClaudeBridge
                 case "/station/part/remove-bodies":
                     if (method != "POST") throw new Exception("POST required");
                     return RemoveBodiesFromPart(body);
+                case "/station/part/set-frame":
+                    if (method != "POST") throw new Exception("POST required");
+                    return SetPartFrame(body);
+                case "/station/part/create-solid":
+                    if (method != "POST") throw new Exception("POST required");
+                    return CreateSolidPart(body);
+                case "/station/part/modify-solid":
+                    if (method != "POST") throw new Exception("POST required");
+                    return ModifySolidPart(body);
+                case "/station/part/transform":
+                    if (method != "POST") throw new Exception("POST required");
+                    return TransformPart(body);
+                case "/station/attachments":  return GetAttachments(query);
+                case "/station/attach":
+                    if (method != "POST") throw new Exception("POST required");
+                    return AttachObject(body);
+                case "/station/detach":
+                    if (method != "POST") throw new Exception("POST required");
+                    return DetachObject(body);
+                case "/station/object/copy":
+                    if (method != "POST") throw new Exception("POST required");
+                    return CopyObject(body);
+                case "/station/object/move-to":
+                    if (method != "POST") throw new Exception("POST required");
+                    return MoveObjectTo(body);
+                case "/station/logic":        return GetStationLogic(query);
+                case "/station/logic/edit":
+                    if (method != "POST") throw new Exception("POST required");
+                    return EditStationLogic(body);
+                case "/station/logic/library": return GetSmartComponentLibrary();
                 case "/station/save":         return SaveStation();
+
+                // ── Physics & mechanisms ──────────────────────
+                case "/physics/get":          return GetPhysics(query);
+                case "/physics/set":
+                    if (method != "POST") throw new Exception("POST required");
+                    return SetPhysics(body);
+                case "/physics/settings":     return PhysicsSettings(method, body);
+                case "/mechanism/create":
+                    if (method != "POST") throw new Exception("POST required");
+                    return CreateMechanism(body);
+                case "/mechanism/joints":
+                    if (method != "POST") throw new Exception("POST required");
+                    return MechanismJoints(body);
+                case "/workobjects/create":
+                    if (method != "POST") throw new Exception("POST required");
+                    return CreateWorkObject(body);
+                case "/workobjects/delete":
+                    if (method != "POST") throw new Exception("POST required");
+                    return DeleteWorkObjects(body);
 
                 // ── RAPID ─────────────────────────────────────
                 case "/rapid/tasks":          return GetRapidTasks();
@@ -390,6 +450,8 @@ namespace ClaudeBridge
 
                 // ── Controller ────────────────────────────────
                 case "/controller/status":    return GetControllerStatus();
+                case "/controller/config/signals":
+                    return method == "GET" ? ListConfigSignals(query) : CreateConfigSignals(body);
 
                 // ── Simulation ────────────────────────────────
                 case "/simulation/start":     return StartSimulation();
@@ -422,6 +484,9 @@ namespace ClaudeBridge
 
                 // ── Collision Detection ───────────────────────
                 case "/collision/check":      return CheckCollisions();
+                case "/collision/set":
+                    if (method != "POST") throw new Exception("POST required");
+                    return CreateCollisionSet(body);
 
                 // ── Screenshot ────────────────────────────────
                 case "/screenshot":           return TakeScreenshot(body);
@@ -440,12 +505,38 @@ namespace ClaudeBridge
             return s;
         }
 
+        // Controller named by the current request (several controllers, one per robot); null = the first one.
+        private string _requestController;
+
+        private static string RequestedController(NameValueCollection query, string body)
+        {
+            var q = query?["controller"];
+            if (!string.IsNullOrWhiteSpace(q)) return q.Trim();
+            if (!string.IsNullOrEmpty(body) && body.TrimStart().StartsWith("{"))
+            {
+                try
+                {
+                    var c = (string)JObject.Parse(body)["controller"];
+                    if (!string.IsNullOrWhiteSpace(c)) return c.Trim();
+                }
+                catch { }
+            }
+            return null;
+        }
+
         private VirtualController GetController()
         {
             var station = GetActiveStation();
             if (station.VirtualControllers.Count == 0)
                 throw new Exception("No controller in station");
-            return station.VirtualControllers[0];
+            if (string.IsNullOrEmpty(_requestController))
+                return station.VirtualControllers[0];
+            foreach (VirtualController vc in station.VirtualControllers)
+                if (string.Equals(vc.Name, _requestController, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(vc.SystemId, _requestController, StringComparison.OrdinalIgnoreCase))
+                    return vc;
+            var names = string.Join(", ", station.VirtualControllers.Cast<VirtualController>().Select(v => v.Name));
+            throw new Exception("Controller '" + _requestController + "' not found in the station. Controllers: " + names);
         }
 
         private Controller ConnectToController()
@@ -687,7 +778,10 @@ namespace ClaudeBridge
                     if (depth < MaxMaxDepth) Find(child, path, depth + 1);
                 }
             }
-            Find(station, "", 0);
+            if (name.Contains("/"))
+                exact.Add(Tuple.Create(ResolveObject(station, name), name));   // path: no search
+            else
+                Find(station, "", 0);
 
             var candidates = exact.Count > 0 ? exact : partial;
             if (candidates.Count == 0)
@@ -1173,7 +1267,10 @@ namespace ClaudeBridge
                     if (depth < MaxMaxDepth) Find(child, depth + 1);
                 }
             }
-            Find(station, 0);
+            if (sourceName.Contains("/"))
+                part = ResolveObject(station, sourceName) as Part ?? throw new Exception("'" + sourceName + "' is not a Part");
+            else
+                Find(station, 0);
             if (part == null) throw new Exception("No Part named '" + sourceName + "'");
 
             // Expected box (global) from the mesh cache, same indexing as rs_get_object_parts
@@ -1319,7 +1416,10 @@ namespace ClaudeBridge
                     if (depth < MaxMaxDepth) Find(child, depth + 1);
                 }
             }
-            Find(station, 0);
+            if (sourceName.Contains("/"))
+                part = ResolveObject(station, sourceName) as Part ?? throw new Exception("'" + sourceName + "' is not a Part");
+            else
+                Find(station, 0);
             if (part == null) throw new Exception("No Part named '" + sourceName + "'");
 
             var cache = GetBodyBoxes(part, "mesh", 20);
@@ -1371,6 +1471,281 @@ namespace ClaudeBridge
                 bodyCountAfter = part.Bodies.Count,
                 bodies = report,
                 note = "Body indices of this Part have changed: re-run rs_get_object_parts before using indices again. Undo with Ctrl+Z. Station not saved."
+            };
+        }
+
+        // ── GET /station/logic?component=&properties=true&frames=true&frameFilter= ─
+        // Read-only view of the Station Logic (station-level signals, I/O connections, property
+        // bindings), of every SmartComponent (properties, signals, internal connections/bindings,
+        // child components) and of the station frames (Paths & Targets > Frames).
+
+        private static string ObjName(ProjectObject po, Station station)
+        {
+            if (po == null) return null;
+            if (ReferenceEquals(po, station)) return "(Station Logic)";
+            return string.IsNullOrEmpty(po.Name) ? "(" + po.GetType().Name + ")" : po.Name;
+        }
+
+        private static string ValueText(object v)
+        {
+            if (v == null) return null;
+            if (v is ProjectObject po) return po.Name + " (" + po.GetType().Name + ")";
+            if (v is double d) return Math.Round(d, 6).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var s = Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture);
+            return s != null && s.Length > 300 ? s.Substring(0, 300) + "…" : s;
+        }
+
+        private static List<object> DescribeSignals(IOSignalCollection signals)
+        {
+            var list = new List<object>();
+            foreach (IOSignal s in signals)
+                list.Add(new { name = s.Name, type = s.SignalType.ToString(), isInput = s.IsInput, value = ValueText(s.Value), autoReset = s.AutoReset });
+            return list;
+        }
+
+        private static List<object> DescribeConnections(IOConnectionCollection conns, Station station)
+        {
+            var list = new List<object>();
+            foreach (IOConnection c in conns)
+                list.Add(new
+                {
+                    source = ObjName(c.SourceObject, station) ?? c.SourceObjectName,
+                    sourceSignal = c.SourceSignal,
+                    target = ObjName(c.TargetObject, station) ?? c.TargetObjectName,
+                    targetSignal = c.TargetSignal,
+                    allowCycle = c.AllowCycle
+                });
+            return list;
+        }
+
+        private static List<object> DescribeBindings(PropertyBindingCollection bindings, Station station)
+        {
+            var list = new List<object>();
+            foreach (PropertyBinding b in bindings)
+                list.Add(new
+                {
+                    source = ObjName(b.SourceObject, station) ?? b.SourceObjectName,
+                    sourceProperty = b.SourceProperty,
+                    target = ObjName(b.TargetObject, station) ?? b.TargetObjectName,
+                    targetProperty = b.TargetProperty
+                });
+            return list;
+        }
+
+        private object GetStationLogic(NameValueCollection query)
+        {
+            var station = GetActiveStation();
+            var componentFilter = query["component"];
+            bool withProps = query["properties"] != "false";
+            bool withFrames = query["frames"] != "false";
+            var frameFilter = query["frameFilter"];
+
+            var components = new List<object>();
+            void Walk(ProjectObject parent, string parentPath, int depth)
+            {
+                foreach (var child in ChildrenOf(parent))
+                {
+                    if (!(child is SmartComponent sc)) { continue; }
+                    var path = string.IsNullOrEmpty(parentPath) ? sc.Name : parentPath + "/" + sc.Name;
+                    bool include = string.IsNullOrEmpty(componentFilter)
+                        || (sc.Name ?? "").IndexOf(componentFilter, StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (include)
+                    {
+                        var o = new Dictionary<string, object>
+                        {
+                            ["name"] = sc.Name,
+                            ["path"] = path,
+                            ["typeName"] = sc.TypeDisplayName,
+                            ["description"] = sc.Description
+                        };
+                        if (!string.IsNullOrEmpty(sc.CodeBehindLocation)) o["codeBehind"] = sc.CodeBehindLocation;
+                        if (withProps)
+                        {
+                            var props = new List<object>();
+                            foreach (DynamicProperty p in sc.Properties)
+                                props.Add(new { name = p.Name, type = p.ValueType?.Name, value = p.DisplayValue ?? ValueText(p.Value), readOnly = p.ReadOnly });
+                            o["properties"] = props;
+                        }
+                        o["signals"] = DescribeSignals(sc.IOSignals);
+                        if (sc.Connections.Count > 0) o["connections"] = DescribeConnections(sc.Connections, station);
+                        if (sc.Bindings.Count > 0) o["bindings"] = DescribeBindings(sc.Bindings, station);
+                        var kids = new List<string>();
+                        foreach (GraphicComponent g in sc.GraphicComponents) kids.Add(g.Name + " (" + g.GetType().Name + ")");
+                        if (kids.Count > 0) o["children"] = kids;
+                        components.Add(o);
+                    }
+                    if (depth < 8) Walk(sc, path, depth + 1); // nested smart components
+                }
+            }
+            Walk(station, "", 0);
+
+            var result = new Dictionary<string, object>
+            {
+                ["stationName"] = station.Name,
+                ["stationLogic"] = new
+                {
+                    signals = DescribeSignals(station.IOSignals),
+                    connections = DescribeConnections(station.Connections, station),
+                    bindings = DescribeBindings(station.Bindings, station)
+                },
+                ["smartComponents"] = components
+            };
+
+            if (withFrames)
+            {
+                // RAPID work objects (wobjdata), as RobotStudio places them in the station
+                object Pose(Transform t)
+                {
+                    try
+                    {
+                        var m = t.GlobalMatrix;
+                        var e = m.EulerZYX;
+                        return new
+                        {
+                            position = Vec3Mm(m.Translation),
+                            eulerZYX_deg = new
+                            {
+                                rx = Math.Round(e.x * 180 / Math.PI, 3),
+                                ry = Math.Round(e.y * 180 / Math.PI, 3),
+                                rz = Math.Round(e.z * 180 / Math.PI, 3)
+                            },
+                            xAxis = new { x = Math.Round(m.x.x, 4), y = Math.Round(m.x.y, 4), z = Math.Round(m.x.z, 4) }
+                        };
+                    }
+                    catch { return null; }
+                }
+                var wobjs = new List<object>();
+                foreach (VirtualController vc in station.VirtualControllers)
+                {
+                    var tasks = vc.Tasks.Cast<RsTask>().Concat(vc.NonMotionTasks.Cast<RsTask>());
+                    foreach (var task in tasks)
+                        foreach (var d in task.DataDeclarations)
+                        {
+                            if (!(d is RsWorkObject wo)) continue;
+                            if (!string.IsNullOrEmpty(frameFilter) && (wo.Name ?? "").IndexOf(frameFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                            wobjs.Add(new
+                            {
+                                name = wo.Name,
+                                controller = vc.Name,
+                                task = task.Name,
+                                module = wo.ModuleName,
+                                robotHold = wo.RobotHold,
+                                userFrameProgrammed = wo.UserFrameProgrammed,
+                                userFrameMechanicalUnit = wo.UserFrameMechanicalUnit,
+                                userFrame = Pose(wo.UserFrame),
+                                objectFrame = Pose(wo.ObjectFrame)
+                            });
+                        }
+                }
+                result["workObjects"] = wobjs;
+
+                var frames = new List<object>();
+                foreach (Frame f in station.Frames)
+                {
+                    if (!string.IsNullOrEmpty(frameFilter) && (f.Name ?? "").IndexOf(frameFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    var fo = new Dictionary<string, object> { ["name"] = f.Name };
+                    try
+                    {
+                        var m = f.Transform.GlobalMatrix;
+                        fo["position"] = Vec3Mm(m.Translation);
+                        var e = m.EulerZYX;
+                        fo["eulerZYX_deg"] = new
+                        {
+                            rx = Math.Round(e.x * 180 / Math.PI, 3),
+                            ry = Math.Round(e.y * 180 / Math.PI, 3),
+                            rz = Math.Round(e.z * 180 / Math.PI, 3)
+                        };
+                    }
+                    catch { }
+                    frames.Add(fo);
+                }
+                result["stationFrames"] = frames;
+            }
+            return result;
+        }
+
+        // ── POST /station/part/set-frame ──────────────────────────────────────
+        // Body: {"name":"Palette_28x38","origin":[x,y,z],"xAxis":[x,y,z],"zAxis":[x,y,z]}  (mm, station frame)
+        // Moves the Part's local frame to the given pose WITHOUT moving its geometry (bodies are
+        // re-placed at their previous global pose). Y = Z x X. One undo step.
+        private object SetPartFrame(string body)
+        {
+            var station = GetActiveStation();
+            var req = JObject.Parse(body ?? "{}");
+            var name = (string)req["name"];
+            if (string.IsNullOrWhiteSpace(name)) throw new Exception("Required: name, origin, xAxis, zAxis");
+
+            ABB.Robotics.Math.Vector3 Vec(string key, double scale)
+            {
+                var a = req[key] as JArray;
+                if (a == null || a.Count != 3) throw new Exception(key + " must be [x,y,z]");
+                return new ABB.Robotics.Math.Vector3((double)a[0] * scale, (double)a[1] * scale, (double)a[2] * scale);
+            }
+            var origin = Vec("origin", 0.001);
+            var xAxis = Vec("xAxis", 1).Normalized();
+            var zAxis = Vec("zAxis", 1).Normalized();
+            if (Math.Abs(xAxis.Dot(zAxis)) > 1e-6)
+                throw new Exception("xAxis and zAxis must be perpendicular");
+            var yAxis = zAxis.Cross(xAxis);
+            var frame = new ABB.Robotics.Math.Matrix4(xAxis, yAxis, zAxis, origin);
+
+            Part part = null;
+            void Find(ProjectObject parent, int depth)
+            {
+                foreach (var child in ChildrenOf(parent))
+                {
+                    if (part != null) return;
+                    if (child is Part p && (p.Name ?? "").Equals(name, StringComparison.OrdinalIgnoreCase)) { part = p; return; }
+                    if (depth < MaxMaxDepth) Find(child, depth + 1);
+                }
+            }
+            if (name.Contains("/"))
+                part = ResolveObject(station, name) as Part ?? throw new Exception("'" + name + "' is not a Part");
+            else
+                Find(station, 0);
+            if (part == null) throw new Exception("No Part named '" + name + "'");
+
+            var before = part.GetBoundingBox(true);
+            var bodies = part.Bodies.Cast<Body>().ToList();
+            var poses = bodies.Select(b => b.Transform.GlobalMatrix).ToList();
+
+            var undo = Project.UndoContext;
+            undo.BeginUndoStep("ClaudeBridge: set frame of " + part.Name);
+            try
+            {
+                part.Transform.GlobalMatrix = frame;
+                for (int i = 0; i < bodies.Count; i++)
+                    bodies[i].Transform.GlobalMatrix = poses[i]; // geometry stays where it was
+            }
+            finally
+            {
+                undo.EndUndoStep();
+            }
+
+            var after = part.GetBoundingBox(true);
+            double dev = (before.IsValid() && after.IsValid()) ? new[] {
+                Math.Abs(after.min.x - before.min.x), Math.Abs(after.min.y - before.min.y), Math.Abs(after.min.z - before.min.z),
+                Math.Abs(after.max.x - before.max.x), Math.Abs(after.max.y - before.max.y), Math.Abs(after.max.z - before.max.z)
+            }.Max() * 1000 : double.NaN;
+
+            var g = part.Transform.GlobalMatrix;
+            var e = g.EulerZYX;
+            return new
+            {
+                success = true,
+                name = part.Name,
+                frame = new
+                {
+                    origin = Vec3Mm(g.Translation),
+                    xAxis = new { x = Math.Round(g.x.x, 4), y = Math.Round(g.x.y, 4), z = Math.Round(g.x.z, 4) },
+                    yAxis = new { x = Math.Round(g.y.x, 4), y = Math.Round(g.y.y, 4), z = Math.Round(g.y.z, 4) },
+                    zAxis = new { x = Math.Round(g.z.x, 4), y = Math.Round(g.z.y, 4), z = Math.Round(g.z.z, 4) },
+                    eulerZYX_deg = new { rx = Math.Round(e.x * 180 / Math.PI, 3), ry = Math.Round(e.y * 180 / Math.PI, 3), rz = Math.Round(e.z * 180 / Math.PI, 3) }
+                },
+                bodyCount = bodies.Count,
+                boundingBox = BBoxMm(after),
+                geometryDeviation_mm = Math.Round(dev, 2),
+                note = "Geometry is unchanged if geometryDeviation_mm is ~0. Undo with Ctrl+Z. Station not saved."
             };
         }
 
@@ -1534,16 +1909,22 @@ namespace ClaudeBridge
                         var searchRoot = Path.Combine(diskCtrl.SystemPath, "HOME");
                         if (Directory.Exists(searchRoot))
                         {
-                            foreach (var pattern in new[] { "*.mod", "*.sys", "*.sysx", "*.pgf" })
+                            // Several copies may exist in sub-folders: take the most recent one
+                            var newest = new[] { "*.mod", "*.modx", "*.sys", "*.sysx", "*.pgf" }
+                                .SelectMany(p => Directory.GetFiles(searchRoot, p, SearchOption.AllDirectories))
+                                .Where(f => Path.GetFileNameWithoutExtension(f).Equals(moduleName, StringComparison.OrdinalIgnoreCase))
+                                .OrderByDescending(f => File.GetLastWriteTime(f))
+                                .FirstOrDefault();
+                            if (newest != null)
                             {
-                                foreach (var f in Directory.GetFiles(searchRoot, pattern, SearchOption.AllDirectories))
+                                return new
                                 {
-                                    if (Path.GetFileNameWithoutExtension(f).Equals(moduleName, StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        string text = File.ReadAllText(f);
-                                        return new { task = taskName, module = moduleName, type = "program", text };
-                                    }
-                                }
+                                    task = taskName, module = moduleName, type = "program",
+                                    text = File.ReadAllText(newest),
+                                    source = "disk: " + newest,
+                                    sourceModified = File.GetLastWriteTime(newest).ToString("yyyy-MM-dd HH:mm:ss"),
+                                    note = "Read from the virtual controller's disk copy; it may be older than the module loaded in the controller."
+                                };
                             }
                         }
                         // Strategy 4: Controller filesystem search
@@ -1581,11 +1962,16 @@ namespace ClaudeBridge
                         step = "RWS";
                         try
                         {
-                            using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) })
+                            // RWS port of THIS station's controller: port 80 may belong to another RobotStudio.
+                            var rwsPort = KnownRwsPort(GetController().SystemId)
+                                ?? throw new Exception("RWS port of the controller not known yet");
+                            // Virtual controller: HTTPS with a self-signed certificate, on loopback only.
+                            using (var handler = new HttpClientHandler { ServerCertificateCustomValidationCallback = (m, c, ch, e) => true })
+                            using (var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) })
                             {
                                 var auth = Convert.ToBase64String(Encoding.ASCII.GetBytes("Default User:robotics"));
                                 http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", auth);
-                                var rwsUrl = "http://localhost:80/rw/rapid/tasks/" + Uri.EscapeDataString(taskName ?? "T_ROB1")
+                                var rwsUrl = "https://127.0.0.1:" + rwsPort + "/rw/rapid/tasks/" + Uri.EscapeDataString(taskName ?? "T_ROB1")
                                     + "/modules/" + Uri.EscapeDataString(moduleName) + "/text";
                                 var resp = http.GetAsync(rwsUrl).Result;
                                 if (resp.IsSuccessStatusCode)
@@ -1870,7 +2256,8 @@ namespace ClaudeBridge
                 systemPath = ctrl.SystemPath,
                 runMode = TryGetStringProperty(ctrl, "RunMode") ?? "unknown",
                 simulationState = Simulator.State.ToString(),
-                simulationSpeed = Simulator.SimulationSpeed
+                simulationSpeed = Simulator.SimulationSpeed,
+                fullSpeed = Simulator.FullSpeed
             };
         }
 
@@ -1935,21 +2322,56 @@ namespace ClaudeBridge
             {
                 state = Simulator.State.ToString(),
                 currentTime = Simulator.CurrentTime,
-                simulationSpeed = Simulator.SimulationSpeed
+                simulationSpeed = Simulator.SimulationSpeed,
+                // "As fast as possible" in the Simulation Clock options.
+                // When true, SimulationSpeed is ignored.
+                fullSpeed = Simulator.FullSpeed
             };
         }
 
         private object GetSimulationSpeed()
         {
-            return new { simulationSpeed = Simulator.SimulationSpeed };
+            return new
+            {
+                simulationSpeed = Simulator.SimulationSpeed,
+                fullSpeed = Simulator.FullSpeed
+            };
         }
 
+        // Body: { speed?: number, fullSpeed?: bool }
+        // - fullSpeed true: "As fast as possible" (speed is kept but ignored)
+        // - speed alone: set the multiplier and leave "As fast as possible"
         private object SetSimulationSpeed(string body)
         {
-            var data = JObject.Parse(body);
-            var speed = data["speed"]?.Value<double>() ?? 1.0;
-            Simulator.SimulationSpeed = speed;
-            return new { success = true, message = "Simulation speed set to " + speed };
+            var data = JObject.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+            var speedToken = data["speed"];
+            var fullToken = data["fullSpeed"];
+            if (speedToken == null && fullToken == null)
+                throw new ArgumentException("Provide 'speed' and/or 'fullSpeed'");
+
+            if (speedToken != null)
+            {
+                var speed = speedToken.Value<double>();
+                if (speed <= 0)
+                    throw new ArgumentException("'speed' must be greater than 0");
+                Simulator.SimulationSpeed = speed;
+            }
+
+            if (fullToken != null)
+                Simulator.FullSpeed = fullToken.Value<bool>();
+            else
+                Simulator.FullSpeed = false;
+
+            var message = Simulator.FullSpeed
+                ? "Simulation set to as fast as possible"
+                : "Simulation speed set to " + Simulator.SimulationSpeed;
+            return new
+            {
+                success = true,
+                message,
+                simulationSpeed = Simulator.SimulationSpeed,
+                fullSpeed = Simulator.FullSpeed
+            };
         }
 
         // ── Position Endpoint ────────────────────────────────
