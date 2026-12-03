@@ -112,6 +112,15 @@ namespace ClaudeBridge
                 + Mm(fk.Translation) + " matches neither the flange in the station " + Mm(flange.Translation)
                 + " nor in the robot base " + Mm(flangeInBase.Translation));
 
+            // Right after a station opens, while its virtual controller starts, the IK finds no
+            // solution anywhere: every point would come out unreachable. The current pose must solve.
+            bool ready;
+            try { ready = mech.CalculateInverseKinematics(fk, cur, new double[0], Matrix4.Identity, false, out _); }
+            catch { ready = false; }
+            if (!ready)
+                throw new Exception("Inverse kinematics not ready: it finds no solution even for the robot's current pose. "
+                    + "The virtual controller may still be starting: retry in a few seconds.");
+
             return new ReachContext
             {
                 Mech = mech,
@@ -303,6 +312,15 @@ namespace ClaudeBridge
                         row["atZMax"] = ReachJson(c, below);
                         var above = ReachAt(c, PoseMatrix(x, y, top + tol, q, "scan"), refJ);
                         row["aboveZMax"] = new { z = Math.Round(top + tol, 1), reason = above.Reason };
+                        // The IK only says "no solution" above zMax; an axis sitting on its limit at zMax is the cause.
+                        if (below.Reachable && below.LimitingJoint >= 0 && below.LimitingMargin < 0.5)
+                        {
+                            var i = below.LimitingJoint;
+                            var k = K(c, i);
+                            var v = below.Joints[i];
+                            var lim = (v - below.Mins[i]) < (below.Maxs[i] - v) ? below.Mins[i] : below.Maxs[i];
+                            row["limitedBy"] = "axis " + (i + 1) + " at its limit (" + Math.Round(lim * k, 3) + ")";
+                        }
                     }
                 }
                 else row["zMaxReachable"] = null;
