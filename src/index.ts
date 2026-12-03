@@ -21,6 +21,7 @@ import {
   rwsControllerState, rwsExecutionState, rwsProgramPointer, rwsRecentEvents, rwsIsLocal,
 } from "./rws-client.js";
 import { validateRapidCode } from "./rapid-validator.js";
+import { parseToolData, parseWobjData, symbolPath } from "./reach.js";
 import { checkSimulationSafety, checkExecutionSafety } from "./safety-guard.js";
 
 // ── Helpers ──────────────────────────────────────────────────
@@ -520,7 +521,93 @@ server.tool("rs_mechanism_joints", "Read the joint values, limits and named pose
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rs_create_workobject", "MODIFIES THE STATION. Create a work object (RAPID wobjdata) in the station, Paths & Targets: user frame at position (mm) and eulerZYX_deg [rx,ry,rz] in station coordinates, object frame identity, declared in the given RAPID module. With update=true, moves an existing work object instead. Station only (one undo step, not saved): RobotStudio 'Synchronize to RAPID' writes it to the controller. Read work objects with rs_get_station_logic (frames=true).",
+// ── Reachability (inverse kinematics in RobotStudio, no RAPID executed) ──
+
+const FRAME = z.object({
+  trans: z.tuple([z.number(), z.number(), z.number()]).describe("mm"),
+  rot: z.tuple([z.number(), z.number(), z.number(), z.number()]).describe("quaternion q1..q4"),
+});
+const QUAT = z.tuple([z.number(), z.number(), z.number(), z.number()]);
+const REACH_COMMON = {
+  tool: z.union([z.string(), FRAME]).describe("tooldata: RAPID name read live on the controller (e.g. 'tool1'), or its tframe {trans, rot}. Robot-held tools only."),
+  wobj: z.union([z.string(), z.object({ uframe: FRAME, oframe: FRAME.optional() })]).optional()
+    .describe("wobjdata: RAPID name read live on the controller, or {uframe, oframe}. Default wobj0 (world). Fixed work objects only."),
+  module: z.string().optional().describe("Module of the tooldata / wobjdata when they are LOCAL to a module"),
+  task: z.string().optional().describe("RAPID task of the robot (default: first motion task, T_ROB1 for RWS)"),
+  mechanism: z.string().optional().describe("Robot mechanism in the station, instead of the task's robot"),
+};
+
+async function readRapidValue(task: string, name: string, module?: string): Promise<string> {
+  const r = await rws(symbolPath(task, name, module));
+  if (r.status >= 300) throw new Error(`RAPID data '${name}' not found in task ${task}${module ? ", module " + module : ""} (RWS ${r.status}). Give 'module' for LOCAL data, or the frame values.`);
+  const v = rwsExtract(r.body, "value");
+  if (!v) throw new Error(`RAPID data '${name}': no value in RWS answer`);
+  return v;
+}
+
+async function reachFrames(args: { tool: any; wobj?: any; module?: string; task?: string }) {
+  const task = args.task || "T_ROB1";
+  const source: Record<string, string> = {};
+  let tool = args.tool;
+  if (typeof tool === "string") {
+    const v = await readRapidValue(task, tool, args.module);
+    source.tool = `${tool} = ${v}`;
+    tool = parseToolData(v, args.tool);
+  }
+  let wobj = args.wobj;
+  if (wobj === undefined || (typeof wobj === "string" && wobj.toLowerCase() === "wobj0")) wobj = undefined;
+  else if (typeof wobj === "string") {
+    const v = await readRapidValue(task, wobj, args.module);
+    source.wobj = `${args.wobj} = ${v}`;
+    wobj = parseWobjData(v, args.wobj);
+  }
+  return { tool, wobj, source };
+}
+
+server.tool("rs_check_reach", "Tell whether the robot can reach targets, without running RAPID: inverse kinematics of the robot in the RobotStudio station, then every axis checked against its limits (limits depending on other axes included, e.g. axis 2 / 3 of a palletizer). Points are RAPID robtargets: x, y, z in mm in the work object, orientation q1..q4. Per point: reachable, axis values (degrees), the axis closest to its limit and its margin, or the reason it is not reachable. Read-only: the robot does not move. The controller's own checks (e.g. 50050 'Position outside reach') may still differ slightly; confirm critical points in simulation.",
+  {
+    ...REACH_COMMON,
+    points: z.array(z.object({
+      name: z.string().optional(),
+      x: z.number(), y: z.number(), z: z.number(),
+      q: QUAT.optional().describe("Orientation; default: the 'q' parameter"),
+    })).min(1).max(2000),
+    q: QUAT.optional().describe("Orientation for points without their own q, e.g. [0,0,1,0] = tool Z pointing down"),
+  },
+  async (args) => { try {
+    const { tool, wobj, source } = await reachFrames(args);
+    const points = args.points.map((p, i) => {
+      const q = p.q ?? args.q;
+      if (!q) throw new Error(`point ${p.name ?? i + 1}: no orientation (give q on the point or the q parameter)`);
+      return { ...p, q };
+    });
+    const r = await bridge("/robot/reach", "POST",
+      { tool, wobj, task: args.task, mechanism: args.mechanism, points }, 130000);
+    return ok({ ...source, ...r });
+  } catch (e: any) { return err(e); } }
+);
+
+server.tool("rs_scan_reach", "Find the highest Z the robot can reach above given XY positions, without running RAPID (e.g. the maximum stacking height of a palletizer at a pallet position). For each {x, y} (mm, in the work object) Z goes from zMin to zMax by 'step', then each reachable / unreachable boundary is refined to 'tolerance'. Returns the reachable Z intervals, zMaxReachable, the axis values at zMax and the axis closest to its limit there, and why zMax + tolerance is not reachable. Same tool / work object / orientation rules as rs_check_reach. Read-only. Gaps narrower than 'step' can be missed.",
+  {
+    ...REACH_COMMON,
+    positions: z.array(z.object({ x: z.number(), y: z.number() })).min(1).max(200),
+    q: QUAT.describe("Orientation of the TCP, e.g. [0,0,1,0] = tool Z pointing down"),
+    zMin: z.number().describe("mm"),
+    zMax: z.number().describe("mm"),
+    step: z.number().positive().optional().describe("Sampling step in mm (default 10)"),
+    tolerance: z.number().positive().optional().describe("Precision of the boundaries in mm (default 1)"),
+  },
+  async (args) => { try {
+    const { tool, wobj, source } = await reachFrames(args);
+    const r = await bridge("/robot/reach", "POST", {
+      tool, wobj, task: args.task, mechanism: args.mechanism,
+      scan: { positions: args.positions, q: args.q, zMin: args.zMin, zMax: args.zMax, step: args.step, tolerance: args.tolerance },
+    }, 130000);
+    return ok({ ...source, ...r });
+  } catch (e: any) { return err(e); } }
+);
+
+server.tool("rs_create_workobject","MODIFIES THE STATION. Create a work object (RAPID wobjdata) in the station, Paths & Targets: user frame at position (mm) and eulerZYX_deg [rx,ry,rz] in station coordinates, object frame identity, declared in the given RAPID module. With update=true, moves an existing work object instead. Station only (one undo step, not saved): RobotStudio 'Synchronize to RAPID' writes it to the controller. Read work objects with rs_get_station_logic (frames=true).",
   {
     name: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,31}$/),
     position: z.tuple([z.number(), z.number(), z.number()]),
