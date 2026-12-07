@@ -210,6 +210,7 @@ L'installation est bonne quand `rs_ping` répond depuis Claude. Quatre contrôle
    ClaudeBridge HTTP server started on port 58080 (TcpListener, pid 12345)
    ```
    Un deuxième RobotStudio ouvert en même temps prend le port suivant (58081, etc.).
+   Si Windows refuse toute la plage 58080 à 58099, l'add-in prend un port choisi par Windows et le message le dit ; Claude le trouve quand même (fichier d'instance), mais le `curl` de l'étape 2 doit alors viser ce port.
 
 2. **Dans un terminal, l'add-in :**
    ```powershell
@@ -285,7 +286,7 @@ Tous les outils `rs_*` et `rws_*`, sauf `rs_ping` et `rws_set_controller_url`, a
 
 ### Plusieurs RobotStudio ouverts en même temps
 
-Chaque RobotStudio charge son propre add-in. Celui-ci prend le premier port libre à partir de 58080 (58080 à 58099) et s'inscrit dans `%LOCALAPPDATA%\ClaudeBridge\instances\<pid>.json` : port, nom de la station, et pour chaque contrôleur virtuel son port RWS réel, lu dans le SDK. Le fichier est réécrit toutes les 5 secondes et supprimé à la fermeture de RobotStudio ; un fichier d'un RobotStudio disparu est ignoré.
+Chaque RobotStudio charge son propre add-in. Celui-ci prend le premier port libre à partir de 58080 (58080 à 58099), ou à défaut un port libre choisi par Windows, et s'inscrit dans `%LOCALAPPDATA%\ClaudeBridge\instances\<pid>.json` : port, nom de la station, et pour chaque contrôleur virtuel son port RWS réel, lu dans le SDK. Le fichier est réécrit toutes les 5 secondes et supprimé à la fermeture de RobotStudio ; un fichier d'un RobotStudio disparu est ignoré.
 
 **Pourquoi le port RWS est découvert :** il change à chaque démarrage. Le premier contrôleur virtuel lancé sur le PC, quel que soit son RobotStudio, prend le port 80 ; les suivants prennent d'autres ports (par exemple 5466, 9403). Une adresse figée sur le port 80 peut donc viser le contrôleur d'une autre station.
 
@@ -340,6 +341,7 @@ Les problèmes ci-dessous ont tous été rencontrés pendant la mise au point.
 | L'add-in échoue au chargement avec une erreur Newtonsoft | `Newtonsoft.Json.dll` introuvable au chargement (non rencontré sur le poste de référence, où RobotStudio fournit la 13.0.4) | Copier `Newtonsoft.Json.dll` à côté de `ClaudeBridge.dll` dans `Bin\Addins\ClaudeBridge`, puis relancer RobotStudio |
 | Avertissement `MSB3277` sur `WindowsBase` | Conflit de versions, non bloquant | Ignorer, ou ajouter `<NoWarn>$(NoWarn);MSB3277</NoWarn>` au `.csproj` |
 | `curl http://localhost:58080/ping` ne répond pas, ou `rs_ping` échoue | RobotStudio fermé, add-in non chargé ou non installé | Ouvrir RobotStudio avec une station, lire la fenêtre *Sortie*, réinstaller l'add-in (RobotStudio fermé). La version minimale requise est 26.1 |
+| Au chargement : `ClaudeBridge: no free port between 58080 and 58099 (An attempt was made to access a socket in a way forbidden by its access permissions)` (add-in d'avant le repli) | Windows (WinNAT, utilisé par Hyper-V, WSL ou Docker) a réservé une plage qui couvre 58080 à 58099 ; ces plages changent au redémarrage. `netsh int ipv4 show excludedportrange protocol=tcp` les liste | Installer un add-in récent, qui se replie sur un port choisi par Windows. Ou, en administrateur et RobotStudio fermé : `net stop winnat`, `netsh int ipv4 add excludedportrange protocol=tcp startport=58080 numberofports=20`, `net start winnat` |
 | `rs_ping` répond mais un autre appel `rs_*` ne revient pas | L'interface de RobotStudio est occupée par un calcul lourd (l'add-in traite une opération à la fois sur son fil d'interface) | Attendre la fin. Éviter `source="faces"` sur les très grosses pièces |
 | Aucun outil `rs_*` dans Claude | Claude pas vraiment quitté, JSON invalide, ou `dist\index.js` absent ou mal référencé | Quitter depuis la zone de notification, valider la syntaxe du JSON, vérifier que `dist/index.js` existe (`npm run build`) et que le chemin est absolu, puis relancer |
 | La nouvelle configuration est ignorée | Claude Desktop tourne encore dans la zone de notification, ou le fichier modifié n'est pas celui que l'application lit | Le quitter complètement, puis le relancer. Vérifier l'emplacement du fichier (section 5.1) |
