@@ -1,15 +1,15 @@
 # ABB RobotStudio MCP Server — LiskinLabs Edition
 
-> **v3.1.0 (Safety-First & Hardened Edition)** — Advanced MCP server for ABB RobotStudio and ABB robot controllers with TcpListener transport, 92 MCP tools, AutoLoad, RAPID syntax validator, pre-simulation safety guards, and path-traversal protection.
+> **v3.1.0 (Safety-First & Hardened Edition)** — Advanced MCP server for ABB RobotStudio and ABB robot controllers with TcpListener transport, 94 MCP tools, AutoLoad, RAPID syntax validator, pre-simulation safety guards, and path-traversal protection.
 
 Model Context Protocol (MCP) server for ABB RobotStudio (desktop application) and ABB robot controllers (OmniCore / IRC5 / Virtual Controllers).
 
-Exposes **92 tools** across two transports:
+Exposes **94 tools** across two transports:
 
-- **`rs_*`** (60 tools) — RobotStudio SDK via TcpListener in-process Add-In. Inspect/edit stations, targets, paths, modules, variables, I/O signals, configs. Drive simulation with safety guards. Capture screenshots.
+- **`rs_*`** (62 tools) — RobotStudio SDK via TcpListener in-process Add-In. Inspect/edit stations, targets, paths, modules, variables, I/O signals, configs. Drive simulation with safety guards. Capture screenshots.
 - **`rws_*`** (32 tools) — Robot Web Services REST API direct to controller. Motors, program execution and program pointer, I/O signals, filesystem, mastership / RobotWare 8 control station write access, event log, runtime target controller switching.
 
-Tested with: **ABB RobotStudio 2026 (26.2) + Virtual Controller (RobotWare 7)** on Windows 11 x64.
+Tested with: **ABB RobotStudio 2026 (26.2) + Virtual Controllers (RobotWare 7 and 8)** on Windows 11 x64.
 
 > **Installation guide (French): [INSTALLATION.md](INSTALLATION.md)** — prerequisites, build, add-in install, Claude Desktop / Claude Code configuration, troubleshooting.
 
@@ -97,7 +97,7 @@ curl http://localhost:58080/ping
 
 ## 🛠️ Complete Tool Index (89 Tools)
 
-### SDK Tools (`rs_*`) — 55 tools
+### SDK Tools (`rs_*`) — 62 tools
 - **Connection & Status:** `rs_ping`, `rs_list_instances`, `rs_select_instance`, `rs_controller_status`, `rs_check_safety`
 - **Station Management:** `rs_get_station`, `rs_get_station_logic`, `rs_get_station_objects`, `rs_get_object_parts`, `rs_create_part_from_body`, `rs_remove_part_bodies`, `rs_set_part_frame`, `rs_create_solid_part`, `rs_modify_solid_part`, `rs_transform_part`, `rs_get_attachments`, `rs_attach`, `rs_detach`, `rs_copy_object`, `rs_move_object_to`, `rs_edit_station_logic`, `rs_get_smartcomponent_library`, `rs_list_config_signals`, `rs_create_config_signals`, `rs_save_station`, `rs_get_screenshot`
 - **RAPID Management:** `rs_get_tasks`, `rs_get_modules`, `rs_read_module`, `rs_write_module`, `rs_validate_rapid`
