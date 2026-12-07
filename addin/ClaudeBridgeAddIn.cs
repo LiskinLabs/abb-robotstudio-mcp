@@ -38,7 +38,11 @@ namespace ClaudeBridge
             var addIn = new ClaudeBridgeAddIn();
             addIn.Start();
             Logger.AddMessage(new LogMessage("ClaudeBridge HTTP server started on port " + addIn.Port +
-                " (TcpListener, pid " + System.Diagnostics.Process.GetCurrentProcess().Id + ")"));
+                " (TcpListener, pid " + System.Diagnostics.Process.GetCurrentProcess().Id + ")" +
+                (addIn._portFallbackReason != null
+                    ? ": port chosen by Windows because " + addIn._portFallbackReason +
+                      ". Claude finds it through the instance file; curl http://localhost:58080 will not answer."
+                    : "")));
         }
 
         public void Start()

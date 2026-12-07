@@ -45,24 +45,39 @@ namespace ClaudeBridge
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                          "ClaudeBridge", "instances");
 
+        // Set when 58080..58099 were all refused and the add-in took a port chosen by Windows.
+        private string _portFallbackReason;
+
         // Binds the first free loopback port. Exclusive use, so a second RobotStudio cannot share it.
+        // When the whole range is refused (all taken, or reserved by Windows: WinNAT / Hyper-V
+        // reserve port ranges that change at reboot, and binding there fails with "access forbidden"),
+        // takes a free port chosen by Windows. The MCP server finds it in the instance file.
         private void BindFirstFreePort()
         {
             Exception last = null;
             for (int p = FirstPort; p < FirstPort + PortCount; p++)
             {
-                var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, p) { ExclusiveAddressUse = true };
-                try
-                {
-                    l.Start();
-                    _listener = l;
-                    _port = p;
-                    return;
-                }
-                catch (System.Net.Sockets.SocketException ex) { last = ex; }
+                if (TryBind(p, out last)) return;
             }
-            throw new Exception("ClaudeBridge: no free port between " + FirstPort + " and " +
-                (FirstPort + PortCount - 1) + " (" + last?.Message + ")");
+            _portFallbackReason = "no free port between " + FirstPort + " and " +
+                (FirstPort + PortCount - 1) + " (" + last?.Message + ")";
+            if (TryBind(0, out var ex0)) return;
+            throw new Exception("ClaudeBridge: " + _portFallbackReason +
+                ", and no port from Windows either (" + ex0?.Message + ")");
+        }
+
+        private bool TryBind(int port, out Exception error)
+        {
+            var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, port) { ExclusiveAddressUse = true };
+            try
+            {
+                l.Start();
+                _listener = l;
+                _port = ((System.Net.IPEndPoint)l.LocalEndpoint).Port;
+                error = null;
+                return true;
+            }
+            catch (System.Net.Sockets.SocketException ex) { error = ex; return false; }
         }
 
         private void StartRegistry()
