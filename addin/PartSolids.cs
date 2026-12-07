@@ -83,6 +83,21 @@ namespace ClaudeBridge
             var frame = part.Transform.GlobalMatrix;
             var solid = BuildSolid(req, frame, out var expected);
 
+            // keepMesh: the new solid is only used for physics/collisions; the current display mesh
+            // (e.g. a mesh-only Part made by /station/part/scale) is put back after the body is added.
+            bool keepMesh = req["keepMesh"] != null && (bool)req["keepMesh"];
+            var keptMeshes = new List<KeyValuePair<DetailLevels, MeshPart>>();
+            if (keepMesh)
+            {
+                foreach (var lv in new[] { DetailLevels.Fine, DetailLevels.Medium, DetailLevels.Coarse })
+                {
+                    MeshPart mp = null;
+                    try { mp = part.Mesh[lv]; } catch { }
+                    if (mp != null && !keptMeshes.Any(m => ReferenceEquals(m.Value, mp))) keptMeshes.Add(new KeyValuePair<DetailLevels, MeshPart>(lv, mp.Clone()));
+                }
+                if (keptMeshes.Count == 0) throw new Exception("keepMesh: Part '" + part.Name + "' has no mesh to keep. Nothing changed.");
+            }
+
             var undo = Project.UndoContext;
             undo?.BeginUndoStep("ClaudeBridge: modify solid " + part.Name);
             try
@@ -91,6 +106,11 @@ namespace ClaudeBridge
                 foreach (var b in oldBodies) part.Bodies.Remove(b);
                 part.Bodies.Add(solid);
                 solid.Transform.GlobalMatrix = placed;
+                if (keepMesh)
+                {
+                    foreach (var m in keptMeshes) part.Mesh[m.Key] = m.Value;
+                    part.Mesh.Rebuild();
+                }
             }
             finally
             {

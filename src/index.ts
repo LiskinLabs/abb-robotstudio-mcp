@@ -365,6 +365,7 @@ server.tool("rs_modify_solid_part", "MODIFIES THE STATION. Replace the geometry 
     name: z.string().min(1).describe("Exact name of the existing Part"),
     ...solidDims,
     force: z.boolean().optional().describe("Replace even when the Part has several bodies (default false)"),
+    keepMesh: z.boolean().optional().describe("Keep the current display mesh and use the new solid only as the body (physics, collisions). E.g. give a mesh-only Part from rs_scale_part a collision box. RobotStudio may re-facet the body later (station reload) and show the solid instead (default false)"),
   },
   async (args) => { try {
     return ok(await bridge("/station/part/modify-solid", "POST", args, 60000));
@@ -383,7 +384,7 @@ server.tool("rs_transform_part", "MODIFIES THE STATION. Move a whole Part rigidl
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rs_scale_part", "MODIFIES THE STATION. Scale a Part about its frame origin, along its own frame axes (the frame stays put). Give factors [sx,sy,sz] or a target size [x,y,z] in mm along the Part X, Y, Z axes (0 keeps an axis). Equal factors use the SDK scale and keep the CAD geometry. Different factors: the SDK cannot scale CAD bodies per axis, so the display mesh is scaled and the CAD bodies are REMOVED (the Part becomes mesh only, like an STL import); this needs meshOnly=true, may not be undoable with Ctrl+Z, so try it on a copy first (rs_copy_object). Returns the factors and the extents before/after. Does not save the station.",
+server.tool("rs_scale_part", "MODIFIES THE STATION. Scale a Part about its frame origin, along its own frame axes (the frame stays put). Give factors [sx,sy,sz] or a target size [x,y,z] in mm along the Part X, Y, Z axes (0 keeps an axis). Equal factors use the SDK scale and keep the CAD geometry. Different factors: the SDK cannot scale CAD bodies per axis, so the display mesh is scaled and the CAD bodies are REMOVED (the Part becomes mesh only, like an STL import). A mesh-only Part has NO physics collision (dynamic copies fall through everything): give it a collision box with rs_modify_solid_part keepMesh=true. This needs meshOnly=true, may not be undoable with Ctrl+Z, so try it on a copy first (rs_copy_object). Returns the factors and the extents before/after. Does not save the station.",
   {
     name: z.string().min(1).describe("Exact name of the Part"),
     factors: z.array(z.number().positive()).length(3).optional().describe("Scale factors along the Part X, Y, Z axes"),
