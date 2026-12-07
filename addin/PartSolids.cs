@@ -175,6 +175,130 @@ namespace ClaudeBridge
             };
         }
 
+        // ── POST /station/part/scale ──────────────────────────────────────────
+        // Body: {"name":"Box1_Tote","factors":[1.017,1.032,1.031]}  or  {"name":"Box1_Tote","size":[310,194,131]}
+        // Scales a Part about its frame origin, along its own frame axes (the frame does not move).
+        // size = target extents in mm along the Part X, Y, Z axes (0 or null keeps that axis).
+        // Equal factors: Part.Scale (the CAD geometry is kept). Different factors: the SDK cannot scale the
+        // CAD bodies per axis, so the display mesh is scaled and the CAD bodies are removed (the Part becomes
+        // mesh only, like an STL import); refused unless meshOnly=true. Mesh changes may not be undoable.
+        private object ScalePart(string body)
+        {
+            var station = GetActiveStation();
+            var req = JObject.Parse(body ?? "{}");
+            var name = (string)req["name"];
+            if (string.IsNullOrWhiteSpace(name)) throw new Exception("Required: name and factors or size");
+            var fa = req["factors"] as JArray;
+            var sz = req["size"] as JArray;
+            if ((fa == null) == (sz == null)) throw new Exception("Give either factors [sx,sy,sz] or size [x,y,z] mm, not both");
+            if ((fa ?? sz).Count != 3) throw new Exception("factors and size need 3 values (Part X, Y, Z)");
+            bool meshOnly = req["meshOnly"] != null && (bool)req["meshOnly"];
+
+            Part part = null;
+            void Find(ProjectObject parent, int depth)
+            {
+                foreach (var child in ChildrenOf(parent))
+                {
+                    if (part != null) return;
+                    if (child is Part p && (p.Name ?? "").Equals(name, StringComparison.OrdinalIgnoreCase)) { part = p; return; }
+                    if (depth < MaxMaxDepth) Find(child, depth + 1);
+                }
+            }
+            Find(station, 0);
+            if (part == null) throw new Exception("No Part named '" + name + "'");
+
+            var levels = new[] { DetailLevels.Fine, DetailLevels.Medium, DetailLevels.Coarse };
+            var meshes = new List<KeyValuePair<DetailLevels, MeshPart>>();
+            foreach (var lv in levels)
+            {
+                MeshPart mp = null;
+                try { mp = part.Mesh[lv]; } catch { }
+                if (mp != null && !meshes.Any(m => ReferenceEquals(m.Value, mp))) meshes.Add(new KeyValuePair<DetailLevels, MeshPart>(lv, mp));
+            }
+            var before = LocalExtentsMm(meshes.Select(m => m.Value));
+
+            var f = new double[3];
+            for (int i = 0; i < 3; i++)
+            {
+                if (fa != null) f[i] = (double)fa[i];
+                else
+                {
+                    var t = sz[i];
+                    if (t == null || t.Type == JTokenType.Null || (double)t == 0) { f[i] = 1; continue; }
+                    if (before == null) throw new Exception("Part '" + part.Name + "' has no mesh to measure; give factors instead of size");
+                    f[i] = (double)t / before[i];
+                }
+                if (!(f[i] > 0.01 && f[i] < 100)) throw new Exception("Scale factor out of range (0.01..100): " + f[i]);
+            }
+            bool uniform = Math.Abs(f[0] - f[1]) < 1e-9 && Math.Abs(f[0] - f[2]) < 1e-9;
+            int bodyCount = part.Bodies.Count;
+            if (!uniform && bodyCount > 0 && !meshOnly)
+                throw new Exception("Factors differ per axis: the SDK can only scale the mesh, and the Part's " + bodyCount +
+                    " CAD bodies would be removed (the Part becomes mesh only). Pass meshOnly=true to accept; try it on a copy first (rs_copy_object). Nothing changed.");
+            if (!uniform && meshes.Count == 0) throw new Exception("Part '" + part.Name + "' has no mesh to scale. Nothing changed.");
+            int instances = part.ChildInstances?.Count ?? 0;
+            if (!uniform && instances > 0)
+                throw new Exception("Part '" + part.Name + "' has " + instances + " instances (copies made by a Source/Copier during the simulation, or CopyInstance). RobotStudio refuses to change the geometry of a Part with instances: reset the simulation or delete them first. Nothing changed.");
+
+            var bbBefore = part.GetBoundingBox(true);
+            var undo = Project.UndoContext;
+            undo?.BeginUndoStep("ClaudeBridge: scale " + part.Name);
+            try
+            {
+                if (uniform) part.Scale(f[0]);
+                else
+                {
+                    var s = new ABB.Robotics.Math.Matrix4(new ABB.Robotics.Math.Vector3(0, 0, 0));
+                    s.Scale(new ABB.Robotics.Math.Vector3(f[0], f[1], f[2]));
+                    var scaled = meshes.Select(m => { var c = m.Value.Clone(); c.Transform(s); return new KeyValuePair<DetailLevels, MeshPart>(m.Key, c); }).ToList();
+                    foreach (var b in part.Bodies.Cast<Body>().ToList()) part.Bodies.Remove(b);
+                    foreach (var m in scaled) part.Mesh[m.Key] = m.Value;
+                    part.Mesh.Rebuild();
+                }
+            }
+            finally
+            {
+                undo?.EndUndoStep();
+            }
+
+            var after = new List<MeshPart>();
+            foreach (var lv in levels) { try { var mp = part.Mesh[lv]; if (mp != null) after.Add(mp); } catch { } }
+            var res = DescribeSolidPart(part, null, "scaled");
+            return new
+            {
+                success = true,
+                result = res,
+                mode = uniform ? "uniform (Part.Scale, CAD kept)" : "per axis (mesh scaled, CAD bodies removed)",
+                factors = f.Select(x => Math.Round(x, 6)).ToArray(),
+                localExtentsBefore_mm = before,
+                localExtentsAfter_mm = LocalExtentsMm(after),
+                previousBoundingBox = bbBefore.IsValid() ? BBoxMm(bbBefore) : null,
+                removedBodies = uniform ? 0 : bodyCount,
+                note = "Extents are along the Part frame axes. A per-axis scale may not be undoable with Ctrl+Z. The station is not saved."
+            };
+        }
+
+        // Extents in mm of mesh vertices (Part-local coordinates) along the Part X, Y, Z axes.
+        private static double[] LocalExtentsMm(IEnumerable<MeshPart> parts)
+        {
+            double[] mn = { double.MaxValue, double.MaxValue, double.MaxValue }, mx = { double.MinValue, double.MinValue, double.MinValue };
+            bool any = false;
+            foreach (var mp in parts)
+            {
+                foreach (var face in mp.GetAllFaces())
+                    foreach (var v in face.Vertices)
+                    {
+                        any = true;
+                        mn[0] = Math.Min(mn[0], v.x); mx[0] = Math.Max(mx[0], v.x);
+                        mn[1] = Math.Min(mn[1], v.y); mx[1] = Math.Max(mx[1], v.y);
+                        mn[2] = Math.Min(mn[2], v.z); mx[2] = Math.Max(mx[2], v.z);
+                    }
+                break; // the finest level is enough
+            }
+            if (!any) return null;
+            return new[] { Math.Round((mx[0] - mn[0]) * 1000, 2), Math.Round((mx[1] - mn[1]) * 1000, 2), Math.Round((mx[2] - mn[2]) * 1000, 2) };
+        }
+
         private static ABB.Robotics.Math.Matrix4 FrameFromRequest(JObject req)
         {
             ABB.Robotics.Math.Vector3 Vec(string key, double[] def, double scale)

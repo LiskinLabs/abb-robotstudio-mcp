@@ -397,6 +397,9 @@ namespace ClaudeBridge
                 case "/station/part/transform":
                     if (method != "POST") throw new Exception("POST required");
                     return TransformPart(body);
+                case "/station/part/scale":
+                    if (method != "POST") throw new Exception("POST required");
+                    return ScalePart(body);
                 case "/station/attachments":  return GetAttachments(query);
                 case "/station/attach":
                     if (method != "POST") throw new Exception("POST required");

@@ -383,6 +383,18 @@ server.tool("rs_transform_part", "MODIFIES THE STATION. Move a whole Part rigidl
   } catch (e: any) { return err(e); } }
 );
 
+server.tool("rs_scale_part", "MODIFIES THE STATION. Scale a Part about its frame origin, along its own frame axes (the frame stays put). Give factors [sx,sy,sz] or a target size [x,y,z] in mm along the Part X, Y, Z axes (0 keeps an axis). Equal factors use the SDK scale and keep the CAD geometry. Different factors: the SDK cannot scale CAD bodies per axis, so the display mesh is scaled and the CAD bodies are REMOVED (the Part becomes mesh only, like an STL import); this needs meshOnly=true, may not be undoable with Ctrl+Z, so try it on a copy first (rs_copy_object). Returns the factors and the extents before/after. Does not save the station.",
+  {
+    name: z.string().min(1).describe("Exact name of the Part"),
+    factors: z.array(z.number().positive()).length(3).optional().describe("Scale factors along the Part X, Y, Z axes"),
+    size: z.array(z.number().nonnegative()).length(3).optional().describe("Target extents in mm along the Part X, Y, Z axes (0 = keep that axis)"),
+    meshOnly: z.boolean().optional().describe("Accept removing the CAD bodies for a per-axis scale (default false)"),
+  },
+  async (args) => { try {
+    return ok(await bridge("/station/part/scale", "POST", args, 120000));
+  } catch (e: any) { return err(e); } }
+);
+
 // ── Attachments, copy and move of station objects ───────────────────────────
 
 server.tool("rs_get_attachments", "List the station attachments (what is attached to what: a tool to a robot flange, a Part to another Part...). For each one: parent and child paths and types, the offset of the child in the parent frame (mm, Euler ZYX degrees) and the child's global pose. Read-only.",
