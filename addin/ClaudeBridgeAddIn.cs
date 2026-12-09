@@ -400,6 +400,10 @@ namespace ClaudeBridge
                 case "/station/part/scale":
                     if (method != "POST") throw new Exception("POST required");
                     return ScalePart(body);
+                case "/station/markups":      return GetMarkups();
+                case "/station/markups/edit":
+                    if (method != "POST") throw new Exception("POST required");
+                    return EditMarkups(body);
                 case "/station/attachments":  return GetAttachments(query);
                 case "/station/attach":
                     if (method != "POST") throw new Exception("POST required");
