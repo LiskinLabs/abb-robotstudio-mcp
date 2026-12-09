@@ -396,6 +396,18 @@ server.tool("rs_scale_part", "MODIFIES THE STATION. Scale a Part about its frame
   } catch (e: any) { return err(e); } }
 );
 
+server.tool("rs_markups", "List the station markups (the text labels drawn in the 3D view, which RobotStudio cannot select or delete in its UI): name, text, visible, position in mm. Without action: read-only. With action delete, hide or show and names: MODIFIES THE STATION. A name matches the markup name, or else its text (case ignored); every name must match exactly one markup or nothing changes. One undo step (Ctrl+Z); does not save the station.",
+  {
+    action: z.enum(["delete", "hide", "show"]).optional().describe("Omit to list; delete, hide or show the markups in names"),
+    names: z.array(z.string().min(1)).optional().describe("Markup names (or texts) to change; required with action"),
+  },
+  async (args) => { try {
+    if (!args.action) return ok(await bridge("/station/markups"));
+    if (!args.names?.length) throw new Error("names [..] required with action");
+    return ok(await bridge("/station/markups/edit", "POST", args));
+  } catch (e: any) { return err(e); } }
+);
+
 // ── Attachments, copy and move of station objects ───────────────────────────
 
 server.tool("rs_get_attachments", "List the station attachments (what is attached to what: a tool to a robot flange, a Part to another Part...). For each one: parent and child paths and types, the offset of the child in the parent frame (mm, Euler ZYX degrees) and the child's global pose. Read-only.",

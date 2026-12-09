@@ -34,7 +34,7 @@ Quatre composants, trois liens :
 | Composant | Rôle | Où il s'exécute |
 |---|---|---|
 | **Claude** (Desktop ou Code) | Lance le serveur MCP et appelle ses outils | Sur le poste |
-| **Serveur MCP** (TypeScript, dossier `src/`) | Expose 95 outils à Claude | En dehors de RobotStudio, lancé par Claude |
+| **Serveur MCP** (TypeScript, dossier `src/`) | Expose 96 outils à Claude | En dehors de RobotStudio, lancé par Claude |
 | **Add-in ClaudeBridge** (C#, dossier `addin/`) | Donne accès au SDK RobotStudio (station, pièces, simulation) | Dans RobotStudio, écoute sur `127.0.0.1:58080` uniquement |
 | **Contrôleur virtuel** | Fait tourner le RAPID de la station et expose les Robot Web Services | Lancé par RobotStudio |
 
@@ -252,20 +252,20 @@ Si les outils `rs_*` n'apparaissent pas dans Claude, passez au dépannage.
 
 ## 7. Les outils
 
-Le serveur expose **95 outils** : 63 outils `rs_*` (SDK RobotStudio via l'add-in) et 32 outils `rws_*` (Robot Web Services).
+Le serveur expose **96 outils** : 64 outils `rs_*` (SDK RobotStudio via l'add-in) et 32 outils `rws_*` (Robot Web Services).
 
 ### 7.1 Ce qui ne modifie rien
 
 | | Outils |
 |---|---|
-| **SDK (32)** | `rs_ping`, `rs_list_instances`, `rs_get_station`, `rs_get_station_logic`, `rs_get_station_objects`, `rs_get_object_parts`, `rs_get_tasks`, `rs_get_modules`, `rs_read_module`, `rs_read_variable`, `rs_list_variables`, `rs_get_execution_errors`, `rs_get_screenshot`, `rs_controller_status`, `rs_simulation_status`, `rs_get_paths`, `rs_get_path_targets`, `rs_read_config`, `rs_check_collisions`, `rs_get_position`, `rs_get_io_signals`, `rs_read_io_signal`, `rs_validate_rapid`, `rs_check_safety`, `rs_get_smartcomponent_library`, `rs_list_config_signals`, `rs_get_physics`, `rs_mechanism_joints` (sans `values`), `rs_get_attachments`, `rs_check_reach`, `rs_scan_reach` (portée calculée sur le modèle du robot, sans exécuter de RAPID) |
+| **SDK (33)** | `rs_ping`, `rs_list_instances`, `rs_get_station`, `rs_get_station_logic`, `rs_get_station_objects`, `rs_get_object_parts`, `rs_get_tasks`, `rs_get_modules`, `rs_read_module`, `rs_read_variable`, `rs_list_variables`, `rs_get_execution_errors`, `rs_get_screenshot`, `rs_controller_status`, `rs_simulation_status`, `rs_get_paths`, `rs_get_path_targets`, `rs_read_config`, `rs_check_collisions`, `rs_get_position`, `rs_get_io_signals`, `rs_read_io_signal`, `rs_validate_rapid`, `rs_check_safety`, `rs_get_smartcomponent_library`, `rs_list_config_signals`, `rs_get_physics`, `rs_mechanism_joints` (sans `values`), `rs_get_attachments`, `rs_check_reach`, `rs_markups` (sans `action`), `rs_scan_reach` (portée calculée sur le modèle du robot, sans exécuter de RAPID) |
 | **RWS (13)** | `rws_controller_status`, `rws_execution_state`, `rws_get_tasks`, `rws_get_modules`, `rws_read_module`, `rws_read_variable`, `rws_get_position`, `rws_get_io_signals`, `rws_read_io`, `rws_get_speed_override`, `rws_event_log`, `rws_list_files`, `rws_read_file` |
 
 ### 7.2 Ce qui modifie la station, le contrôleur ou la simulation
 
 | | Outils |
 |---|---|
-| **SDK (32)** | `rs_select_instance` (choix pour la session, ne touche pas RobotStudio), `rs_create_workobject`, `rs_delete_workobjects`, `rs_create_part_from_body`, `rs_remove_part_bodies`, `rs_set_part_frame`, `rs_create_solid_part`, `rs_modify_solid_part`, `rs_transform_part`, `rs_scale_part`, `rs_attach`, `rs_detach`, `rs_copy_object`, `rs_move_object_to`, `rs_save_station`, `rs_write_module`, `rs_write_variable`, `rs_write_io_signal`, `rs_write_config`, `rs_create_path`, `rs_create_target`, `rs_start_simulation`, `rs_stop_simulation`, `rs_pause_simulation`, `rs_reset_simulation`, `rs_set_sim_speed`, `rs_edit_station_logic`, `rs_create_config_signals`, `rs_create_collision_set`, `rs_set_physics`, `rs_physics_settings` (avec arguments), `rs_create_mechanism` |
+| **SDK (33)** | `rs_select_instance` (choix pour la session, ne touche pas RobotStudio), `rs_create_workobject`, `rs_delete_workobjects`, `rs_create_part_from_body`, `rs_remove_part_bodies`, `rs_set_part_frame`, `rs_create_solid_part`, `rs_modify_solid_part`, `rs_transform_part`, `rs_scale_part`, `rs_attach`, `rs_detach`, `rs_copy_object`, `rs_move_object_to`, `rs_save_station`, `rs_write_module`, `rs_write_variable`, `rs_write_io_signal`, `rs_write_config`, `rs_create_path`, `rs_create_target`, `rs_start_simulation`, `rs_stop_simulation`, `rs_pause_simulation`, `rs_reset_simulation`, `rs_set_sim_speed`, `rs_edit_station_logic`, `rs_create_config_signals`, `rs_create_collision_set`, `rs_set_physics`, `rs_physics_settings` (avec arguments), `rs_create_mechanism`, `rs_markups` (avec `action`) |
 | **RWS (19)** | `rws_set_controller_url`, `rws_set_motors`, `rws_start_program`, `rws_stop_program`, `rws_reset_pp`, `rws_set_pp_routine`, `rws_write_module`, `rws_load_module_from_file`, `rws_unload_module`, `rws_save_program`, `rws_load_program`, `rws_restart_controller`, `rws_write_variable`, `rws_write_io`, `rws_set_speed_override`, `rws_write_file`, `rws_request_mastership`, `rws_release_mastership`, `rws_create_signals` |
 
 Garde-fous à connaître :
