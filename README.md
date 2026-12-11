@@ -7,9 +7,21 @@ Model Context Protocol (MCP) server for ABB RobotStudio (desktop application) an
 Exposes **96 tools** across two transports:
 
 - **`rs_*`** (64 tools) — RobotStudio SDK via TcpListener in-process Add-In. Inspect/edit stations, targets, paths, modules, variables, I/O signals, configs. Drive simulation with safety guards. Capture screenshots.
-- **`rws_*`** (32 tools) — Robot Web Services REST API direct to controller. Motors, program execution and program pointer, I/O signals, filesystem, mastership / RobotWare 8 control station write access, event log, runtime target controller switching.
+- **`rws_*`** (32 tools) — Robot Web Services REST API direct to controller. Motors, program execution and program pointer, I/O signals, filesystem, write access taken per tool (mastership on RobotWare 6 / 7, control station on RobotWare 8), event log, runtime target controller switching.
 
 Tested with: **ABB RobotStudio 2026 (26.2) + Virtual Controllers (RobotWare 7 and 8)** on Windows 11 x64.
+
+### RobotWare versions (`rws_*`)
+
+The RobotWare version is read once per controller (`GET /rw/system`, field `rwversion`) and decides the RWS dialect:
+
+| RobotWare | RWS | Actions | Write access | Restart |
+|---|---|---|---|---|
+| 6 (IRC5) | 1.0 | `?action=…` | mastership `/rw/mastership/{rapid\|cfg\|motion}?action=request` | `POST /ctrl` |
+| 7 (OmniCore) | 2.0 | in the path (`…/loadmod`) | mastership `/rw/mastership/{edit\|motion}/request` | `POST /ctrl/restart` with mastership |
+| 8 | 2.0 | in the path | remote control station (`/rw/controlstation/…`) | `POST /ctrl/restart` with write access |
+
+Tested on virtual controllers: **RobotWare 7.21** (2026-12-11: module write/unload, variables, program pointer, I/O, signal creation, restart, speed override, mastership; motors and program start not tried). RobotWare 8.0.1: write access, signal creation and restart were tried before this change, not yet with it. **RobotWare 6 (RWS 1): implemented from ABB's RWS 1.0 documentation, not tested.**
 
 > **Installation guide (French): [INSTALLATION.md](INSTALLATION.md)** — prerequisites, build, add-in install, Claude Desktop / Claude Code configuration, troubleshooting.
 

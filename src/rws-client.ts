@@ -70,7 +70,9 @@ export class RwsError extends Error {
   status: number;
   body: string;
   constructor(message: string, status: number, body: string) {
-    super(message);
+    // The controller explains a refusal in the body (code and text): keep a short extract
+    const text = body.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+    super(text ? `${message}: ${text}` : message);
     this.name = "RwsError";
     this.status = status;
     this.body = body;
@@ -86,8 +88,10 @@ type RwsSession = {
   digest: { realm: string; nonce: string; qop: string; opaque?: string; nc: number } | null;
   // RobotWare 7 virtual controllers ask for Basic auth (over HTTPS) instead of Digest.
   useBasic: boolean;
-  // RobotWare 8 refuses POST bodies unless the content type carries the API version (v=2.0).
+  // RobotWare 7 / 8 refuse POST bodies unless the content type carries the API version (v=2.0).
   useV2: boolean;
+  // RobotWare version, read once per controller URL (GET /rw/system)
+  rw: RwInfo | null;
 };
 const _sessions = new Map<string, RwsSession>();
 
@@ -95,10 +99,56 @@ function S(): RwsSession {
   const key = getRwsUrl();
   let s = _sessions.get(key);
   if (!s) {
-    s = { cookie: "", digest: null, useBasic: false, useV2: false };
+    s = { cookie: "", digest: null, useBasic: false, useV2: false, rw: null };
     _sessions.set(key, s);
   }
   return s;
+}
+
+// ── RobotWare version ───────────────────────────────────────
+// RobotWare 6 (IRC5) serves RWS 1: actions as "?action=", mastership per domain, Digest auth.
+// RobotWare 7 (OmniCore) serves RWS 2: actions in the path, mastership "edit" / "motion".
+// RobotWare 8 serves RWS 2 without mastership: a remote control station takes write access.
+
+export interface RwInfo {
+  version: string;   // e.g. "7.21.0+229", "6.16.03007"
+  major: number;     // 6, 7, 8...
+  api: 1 | 2;        // RWS version
+  name: string;      // system name
+}
+
+function parseRwInfo(body: string, api: 1 | 2): RwInfo {
+  const version = rwsExtract(body, "rwversion") || rwsExtract(body, "rwversionname");
+  const major = Number(rwsExtract(body, "major")) || Number(version.match(/^(\d+)/)?.[1] ?? 0);
+  if (!major) throw new Error(`Cannot read the RobotWare version from GET /rw/system`);
+  return { version, major, api: major >= 7 ? 2 : api, name: rwsExtract(body, "name") };
+}
+
+/** RobotWare version of the current controller, read once and kept with the session. */
+export async function rwInfo(): Promise<RwInfo> {
+  const s = S();
+  if (s.rw) return s.rw;
+  let info: RwInfo;
+  try {
+    info = parseRwInfo((await rawRws("GET", "/rw/system", undefined, undefined, 2)).body, 2);
+  } catch (e) {
+    // RWS 1 does not know the "v=2.0" media type: ask again without it
+    if (!(e instanceof RwsError && e.status === 406)) throw e;
+    info = parseRwInfo((await rawRws("GET", "/rw/system", undefined, undefined, 1)).body, 1);
+  }
+  s.rw = info;
+  if (info.api === 2) s.useV2 = true;
+  return info;
+}
+
+/** RWS version of the current controller (1 for RobotWare 6, 2 for RobotWare 7 and later). */
+export async function rwsApi(): Promise<1 | 2> {
+  return (await rwInfo()).api;
+}
+
+/** Picks the RWS 2 or RWS 1 form of a path for the current controller. */
+export async function rwsPath(rws2Path: string, rws1Path: string): Promise<string> {
+  return (await rwsApi()) === 2 ? rws2Path : rws1Path;
 }
 
 export function resetRwsSession(): void {
@@ -187,12 +237,23 @@ export async function rws(
     body = pathOrBody;
     contentType = bodyOrCt;
   }
+  // The RobotWare version decides the media types (and, for the callers, the paths)
+  const api = (await rwInfo()).api;
+  return rawRws(method, path, body, contentType, api);
+}
 
+async function rawRws(
+  method: string,
+  path: string,
+  body: string | undefined,
+  contentType: string | undefined,
+  api: 1 | 2
+): Promise<{ status: number; body: string }> {
   const url = `${getRwsUrl()}${path}`;
 
   // Build headers — start with no auth (Digest negotiation), use Digest if already challenged
   const headers: Record<string, string> = {
-    Accept: "application/xhtml+xml;v=2.0",
+    Accept: api === 2 ? "application/xhtml+xml;v=2.0" : "application/xhtml+xml",
   };
   if (S().useBasic) {
     headers["Authorization"] = rwsBasicAuth();
@@ -223,7 +284,7 @@ export async function rws(
     const text = await res.text().catch(() => "");
     if (/v=2.0/.test(text)) {
       S().useV2 = true;
-      return rws(method, path, body, contentType);
+      return rawRws(method, path, body, contentType, api);
     }
     throw new RwsError(`RWS ${method} ${path} → ${res.status}`, res.status, text);
   }
@@ -238,7 +299,7 @@ export async function rws(
     ) {
       await res.text().catch(() => {});
       S().useBasic = true;
-      return rws(method, path, body, contentType);
+      return rawRws(method, path, body, contentType, api);
     }
     if (wwwAuth.toLowerCase().includes("digest")) {
       const challenge = parseDigestChallenge(wwwAuth);
@@ -247,7 +308,7 @@ export async function rws(
         await res.text().catch(() => {});
         S().digest = { ...challenge, nc: 0 };
         // Retry with fresh digest
-        return rws(method, path, body, contentType);
+        return rawRws(method, path, body, contentType, api);
       }
     }
   }
@@ -275,13 +336,79 @@ export async function rwsPostForm(
   return rws("POST", path, formBody, "application/x-www-form-urlencoded");
 }
 
-// ── Control station (RobotWare 8) ───────────────────────────
+// ── Write access ────────────────────────────────────────────
+// One entry point, chosen from the RobotWare version:
+//   RobotWare 6 (RWS 1): mastership per domain, POST /rw/mastership/{rapid|cfg|motion}?action=request
+//   RobotWare 7 (RWS 2): mastership "edit" (RAPID and configuration) or "motion",
+//                        POST /rw/mastership/{edit|motion}/request
+//   RobotWare 8:         no mastership (410): register as a remote control station, then
+//                        POST /rw/controlstation/writeaccess/request
+
+export type WriteDomain = "rapid" | "cfg" | "motion";
+
+// RWS 2 mastership domain for a write domain: RAPID and configuration share "edit"
+function rws2MastershipDomain(domain: WriteDomain | "edit"): string {
+  return domain === "motion" ? "motion" : "edit";
+}
+
+const FORM = "application/x-www-form-urlencoded";
+
+/** Requests mastership (RobotWare 6 / 7). Throws on RobotWare 8, which has none. */
+export async function mastershipRequest(domain: WriteDomain | "edit" = "rapid"): Promise<void> {
+  const rw = await rwInfo();
+  if (rw.major >= 8) {
+    throw new Error(`RobotWare ${rw.version} has no mastership: the rws_* write tools take control station write access themselves.`);
+  }
+  try {
+    if (rw.api === 2) {
+      await rws("POST", `/rw/mastership/${rws2MastershipDomain(domain)}/request`, "", FORM);
+    } else {
+      await rws("POST", `/rw/mastership/${domain === "edit" ? "rapid" : domain}?action=request`, "", FORM);
+    }
+  } catch (e) {
+    if (e instanceof RwsError && (e.status === 403 || e.status === 409)) {
+      throw new Error(`Mastership refused by the controller: another client (RobotStudio, FlexPendant) holds it.` +
+        ` Release it there, then retry. (${e.message})`);
+    }
+    throw e;
+  }
+}
+
+/** Releases mastership (RobotWare 6 / 7); errors are ignored. */
+export async function mastershipRelease(domain: WriteDomain | "edit" = "rapid"): Promise<void> {
+  const rw = await rwInfo().catch(() => null);
+  if (!rw || rw.major >= 8) return;
+  const path = rw.api === 2
+    ? `/rw/mastership/${rws2MastershipDomain(domain)}/release`
+    : `/rw/mastership/${domain === "edit" ? "rapid" : domain}?action=release`;
+  await rws("POST", path, "", FORM).catch(() => {});
+}
+
+/**
+ * Runs fn while holding write access of the right kind for the controller (see above).
+ * domain matters on RobotWare 6 (rapid, cfg or motion mastership) and 7 (motion or edit).
+ */
+export async function withWriteAccess<T>(fn: () => Promise<T>, domain: WriteDomain = "rapid"): Promise<T> {
+  const rw = await rwInfo();
+  if (rw.major >= 8) return withControlStationWriteAccess(fn);
+  await mastershipRequest(domain);
+  try {
+    return await fn();
+  } finally {
+    await mastershipRelease(domain);
+  }
+}
+
+/** Write access for a RAPID write (program, data, program pointer). */
+export function withRapidWriteAccess<T>(fn: () => Promise<T>): Promise<T> {
+  return withWriteAccess(fn, "rapid");
+}
 
 // RobotWare 8 replaced mastership by the control station service: a client must register as a
 // remote control station, then request write access, before it may change the configuration
 // or the RAPID program. Only one control station holds write access (SPoC, single point of
 // control): when another one holds it (for example the FlexPendant), the request is refused.
-export async function withWriteAccess<T>(fn: () => Promise<T>): Promise<T> {
+async function withControlStationWriteAccess<T>(fn: () => Promise<T>): Promise<T> {
   try {
     await rwsPostForm("/rw/controlstation/register/remote", {
       "control-station-name": "ClaudeBridge",
@@ -295,7 +422,7 @@ export async function withWriteAccess<T>(fn: () => Promise<T>): Promise<T> {
     if (!(e instanceof RwsError && e.status === 403 && /already been registered/i.test(e.body))) throw e;
   }
   // RobotWare 8 wants the form content type even on a POST without parameters
-  const form = "application/x-www-form-urlencoded;v=2.0";
+  const form = FORM + ";v=2.0";
   try {
     await rws("POST", "/rw/controlstation/writeaccess/request", "", form);
   } catch (e) {
@@ -305,7 +432,7 @@ export async function withWriteAccess<T>(fn: () => Promise<T>): Promise<T> {
         "Write access refused by the controller" +
         (holder ? `: it is held by the control station "${holder}".` : ".") +
         " Release write access on that control station (or close it), then retry." +
-        ` (${e.message}: ${e.body.slice(0, 200)})`
+        ` (${e.message})`
       );
     }
     throw e;
@@ -328,69 +455,75 @@ async function writeAccessHolder(): Promise<string> {
   );
 }
 
-// Runs a RAPID write with the right kind of access for the controller:
-// mastership on RobotWare 6 / 7, control station write access on RobotWare 8
-// (where the mastership service answers 410 Gone).
-export async function withRapidWriteAccess<T>(fn: () => Promise<T>): Promise<T> {
-  let mastership = false;
-  const path = "/rw/mastership/rapid?action=request";
-  const form = "application/x-www-form-urlencoded";
-  try {
-    try {
-      await rws("POST", path, "", form);
-    } catch (e) {
-      // RobotWare 8 answers 406 to a content type without the API version, before 410
-      if (!(e instanceof RwsError && e.status === 406)) throw e;
-      await rws("POST", path, "", form + ";v=2.0");
-    }
-    mastership = true;
-  } catch (e) {
-    if (!(e instanceof RwsError && (e.status === 410 || e.status === 404 || e.status === 405))) throw e;
-  }
-  if (!mastership) return withWriteAccess(fn);
-  try {
-    return await fn();
-  } finally {
-    await mastershipRelease("rapid");
-  }
-}
+// ── Version-dependent actions ───────────────────────────────
 
-// RobotWare 8 (RWS 2) moved the actions into the path (".../loadmod"); RobotWare 6 / 7 (RWS 1)
-// take them as a query (...?action=loadmod). Try the RWS 2 form first, then the RWS 1 form when
-// the resource does not exist or does not accept the method.
+// RobotWare 7 / 8 (RWS 2) take the actions in the path (".../loadmod"); RobotWare 6 (RWS 1)
+// takes them as a query (...?action=loadmod). The form is chosen from the RobotWare version.
 export async function rwsPostAction(
   rws2Path: string,
   rws1Path: string,
   params: Record<string, string>
 ): Promise<{ status: number; body: string }> {
+  return rwsPostForm(await rwsPath(rws2Path, rws1Path), params);
+}
+
+/** RWS path of a RAPID symbol's value (RWS 2: .../{symbol}/data, RWS 1: /symbol/data/...). */
+export async function rwsSymbolDataPath(task: string, name: string, module?: string): Promise<string> {
+  const sym = `RAPID/${encodeURIComponent(task)}/${module ? encodeURIComponent(module) + "/" : ""}${encodeURIComponent(name)}`;
+  return rwsPath(`/rw/rapid/symbol/${sym}/data`, `/rw/rapid/symbol/data/${sym}`);
+}
+
+/** Sets a RAPID symbol's value. The caller holds the write access. */
+export async function rwsSetSymbol(task: string, name: string, value: string, module?: string) {
+  const p = await rwsSymbolDataPath(task, name, module);
+  return rwsPostAction(p, `${p}?action=set`, { value });
+}
+
+export type RestartMode = "restart" | "pstart";
+
+/**
+ * Restarts the controller: POST /ctrl/restart (RWS 2, with write access, as ABB's App SDK does)
+ * or POST /ctrl (RWS 1). restart = normal restart; pstart = reset RAPID (program and data lost).
+ * The RWS session ends with the restart: it is dropped here.
+ */
+export async function rwsRestartController(mode: RestartMode): Promise<{ status: number; body: string }> {
+  const rw = await rwInfo();
+  const params = { "restart-mode": mode };
   try {
-    return await rwsPostForm(rws2Path, params);
-  } catch (e) {
-    if (e instanceof RwsError && (e.status === 404 || e.status === 405)) {
-      return rwsPostForm(rws1Path, params);
-    }
-    throw e;
+    if (rw.api === 2) return await withWriteAccess(() => rwsPostForm("/ctrl/restart", params));
+    return await rwsPostForm("/ctrl", params);
+  } finally {
+    resetRwsSession();
   }
 }
 
-// ── Mastership ──────────────────────────────────────────────
-
-export async function mastershipRequest(
-  domain: string = "rapid"
+/**
+ * Creates a configuration instance with default values, then sets its attributes.
+ * RWS 2: POST .../instances/create-default, then POST .../instances/{name} with [value,1].
+ * RWS 1: POST .../instances?action=create-default, then .../instances/{name}?action=set.
+ * The caller holds the write access (domain cfg).
+ */
+export async function rwsCfgCreateInstance(
+  domain: string, type: string, name: string, attributes: Record<string, string>
 ): Promise<void> {
-  try {
-    await rws("POST", `/rw/mastership/${domain}?action=request`);
-  } catch (e) {
-    if (e instanceof RwsError && e.status === 410) return; // RobotWare 8: no mastership service
-    throw e;
+  const base = `/rw/cfg/${encodeURIComponent(domain)}/${encodeURIComponent(type)}/instances`;
+  const api = await rwsApi();
+  if (api === 2) {
+    await rwsPostForm(`${base}/create-default`, { name });
+  } else {
+    await rwsPostForm(`${base}?action=create-default`, { name });
+  }
+  if (Object.keys(attributes).length === 0) return;
+  const inst = `${base}/${encodeURIComponent(name)}`;
+  if (api === 2) {
+    // RWS 2 wants each attribute as [value,1]
+    const attrs = Object.fromEntries(Object.entries(attributes).map(([k, v]) => [k, `[${v},1]`]));
+    await rwsPostForm(inst, attrs);
+  } else {
+    await rwsPostForm(`${inst}?action=set`, attributes);
   }
 }
 
-export async function mastershipRelease(
-  domain: string = "rapid"
-): Promise<void> {
-  await rws("POST", `/rw/mastership/${domain}?action=release`).catch(() => {});
-}
 
 // ── XML Extraction ──────────────────────────────────────────
 
@@ -421,10 +554,9 @@ export function rwsIsLocal(): boolean {
 }
 
 // Controller state: motoron, motoroff, guardstop, emergencystop... (/rw/panel/ctrl-state on
-// RobotWare 8, /rw/panel/ctrlstate on RobotWare 6). When both fail, the first error is thrown.
+// RobotWare 7 / 8, /rw/panel/ctrlstate on RobotWare 6).
 export async function rwsControllerState(): Promise<string> {
-  const r = await rws("/rw/panel/ctrl-state").catch((e1) =>
-    rws("/rw/panel/ctrlstate").catch(() => { throw e1; }));
+  const r = await rws(await rwsPath("/rw/panel/ctrl-state", "/rw/panel/ctrlstate"));
   return rwsExtract(r.body, "ctrlstate") || rwsExtract(r.body, "ctrl-state");
 }
 

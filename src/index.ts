@@ -18,10 +18,12 @@ import { type Instance, listInstances, resolveInstance, runWithInstance, instanc
 import {
   rws, rwsExtract, rwsExtractAll, rwsPostForm,
   resetRwsSession, withWriteAccess, withRapidWriteAccess, rwsPostAction, RwsError,
+  rwInfo, rwsSymbolDataPath, rwsSetSymbol, rwsRestartController, rwsCfgCreateInstance,
+  mastershipRequest, mastershipRelease,
   rwsControllerState, rwsExecutionState, rwsProgramPointer, rwsRecentEvents, rwsIsLocal,
 } from "./rws-client.js";
 import { validateRapidCode } from "./rapid-validator.js";
-import { parseToolData, parseWobjData, symbolPath } from "./reach.js";
+import { parseToolData, parseWobjData } from "./reach.js";
 import { checkSimulationSafety, checkExecutionSafety } from "./safety-guard.js";
 
 // ── Helpers ──────────────────────────────────────────────────
@@ -89,7 +91,7 @@ async function uploadLargeModule(task: string, module: string, code: string): Pr
   }
 }
 
-// RAPID task actions, RWS 2 route first (RobotWare 8), then RWS 1 (RobotWare 6 / 7).
+// RAPID task actions, RWS 2 route on RobotWare 7 / 8, RWS 1 route on RobotWare 6.
 // The caller holds the write access.
 function loadModule(task: string, modulepath: string, replace: boolean) {
   return rwsPostAction(`/rw/rapid/tasks/${task}/loadmod`, `/rw/rapid/tasks/${task}?action=loadmod`,
@@ -102,8 +104,7 @@ function unloadModule(task: string, module: string) {
 }
 
 function setSymbolValue(task: string, module: string, variable: string, value: string) {
-  const sym = `/rw/rapid/symbol/RAPID/${task}/${module}/${variable}/data`;
-  return rwsPostAction(sym, `${sym}?action=set`, { value });
+  return rwsSetSymbol(task, variable, value, module);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -563,7 +564,7 @@ const REACH_COMMON = {
 };
 
 async function readRapidValue(task: string, name: string, module?: string): Promise<string> {
-  const r = await rws(symbolPath(task, name, module));
+  const r = await rws(await rwsSymbolDataPath(task, name, module));
   if (r.status >= 300) throw new Error(`RAPID data '${name}' not found in task ${task}${module ? ", module " + module : ""} (RWS ${r.status}). Give 'module' for LOCAL data, or the frame values.`);
   const v = rwsExtract(r.body, "value");
   if (!v) throw new Error(`RAPID data '${name}': no value in RWS answer`);
@@ -1017,14 +1018,18 @@ server.tool("rws_set_controller_url", "Switch the RWS target controller at runti
 
 // ── Controller ───────────────────────────────────────────────
 
-server.tool("rws_controller_status", "Get controller state via RWS (opmode, motors, RAPID execution)", {},
+server.tool("rws_controller_status", "Get controller state via RWS (RobotWare version, opmode, motors, RAPID execution)", {},
   async () => { try {
+    const rw = await rwInfo();
     const [ctrl, opmode, exec] = await Promise.all([
       rwsControllerState(),
       rws("/rw/panel/opmode"),
       rwsExecutionState(),
     ]);
     return ok({
+      system: rw.name,
+      robotWare: rw.version,
+      rwsVersion: rw.api === 2 ? "2.0" : "1.0",
       controllerState: ctrl,
       operatingMode: rwsExtract(opmode.body, "opmode"),
       executionState: exec.state,
@@ -1034,10 +1039,10 @@ server.tool("rws_controller_status", "Get controller state via RWS (opmode, moto
 );
 
 // ── Motors and RAPID execution (RWS) ─────────────────────────
-// RobotWare 8 (RWS 2) takes the actions in the path (/rw/rapid/execution/start) and guards
-// writes with the remote control station write access; RobotWare 6 (RWS 1) takes them as
-// ?action= and uses mastership. RobotWare 7 (RWS 2 with /rw/mastership/edit) is not supported
-// yet. rwsPostAction tries the RWS 2 form first; withRapidWriteAccess picks the access.
+// RobotWare 7 / 8 (RWS 2) take the actions in the path (/rw/rapid/execution/start); RobotWare 6
+// (RWS 1) takes them as ?action=. Write access: mastership on RobotWare 6 and 7 (domain "edit"
+// on 7), remote control station on RobotWare 8. rwsPostAction and withRapidWriteAccess choose
+// from the RobotWare version read once per controller.
 
 const DEFAULT_TASK = "T_ROB1";
 // SYS_CTRL_E_PERMISSION_CONTROLLER_STATE_REJECT: "not allowed in current controller state"
@@ -1089,7 +1094,7 @@ async function explainControllerRefusal(e: any, motorsHint = false): Promise<any
   return new Error(`The controller refused the request (${e.status}${code ? `, code ${code}` : ""}).${hint} (${text})`);
 }
 
-server.tool("rws_set_motors", "MODIFIES THE CONTROLLER STATE: motors on enables robot motion, motors off de-energises the robot. Ask the user before turning motors on. Sent directly; sent again with write access (RobotWare 8 control station, RobotWare 6 mastership) only if the controller asks for it. A RobotStudio virtual controller in guard stop (station simulation stopped) refuses motors on.",
+server.tool("rws_set_motors", "MODIFIES THE CONTROLLER STATE: motors on enables robot motion, motors off de-energises the robot. Ask the user before turning motors on. Sent directly; sent again with write access (mastership on RobotWare 6 / 7, control station on RobotWare 8) only if the controller asks for it. A RobotStudio virtual controller in guard stop (station simulation stopped) refuses motors on.",
   { state: z.enum(["on", "off"]) },
   async ({ state }) => { try {
     await postWithAccessFallback("/rw/panel/ctrl-state", "/rw/panel/ctrlstate?action=setctrlstate",
@@ -1111,7 +1116,7 @@ server.tool("rws_set_motors", "MODIFIES THE CONTROLLER STATE: motors on enables 
 
 // ── rws_start_program (ENHANCED: safety guard) ──
 
-server.tool("rws_start_program", "MOVES THE ROBOT. Start RAPID execution from the current program pointer via RWS: place it first with rws_set_pp_routine ('PP to Routine') or rws_reset_pp, or use mode=reset. The program keeps running after the tool returns: follow it with rws_execution_state, stop it with rws_stop_program. Use cycle=once for tests. The motors must be on (a RobotStudio virtual controller is in guard stop while the station simulation is stopped). The safety check blocks the start when the motors are not on, when a program is already running, or when one of the 10 newest event log entries is an error; do not set force=true without the user's approval. RobotWare 8 and 6; RobotWare 7 not supported yet.",
+server.tool("rws_start_program", "MOVES THE ROBOT. Start RAPID execution from the current program pointer via RWS: place it first with rws_set_pp_routine ('PP to Routine') or rws_reset_pp, or use mode=reset. The program keeps running after the tool returns: follow it with rws_execution_state, stop it with rws_stop_program. Use cycle=once for tests. The motors must be on (a RobotStudio virtual controller is in guard stop while the station simulation is stopped). The safety check blocks the start when the motors are not on, when a program is already running, or when one of the 10 newest event log entries is an error; do not set force=true without the user's approval. RobotWare 6, 7 and 8.",
   {
     mode: z.enum(["continue", "reset"]).optional().describe("reset = first reset the program pointer of ALL normal tasks to main (it stays reset if the start is then refused). Default: continue from the current program pointer"),
     cycle: z.enum(["asis", "once", "forever"]).optional().describe("Run mode: once, forever, or asis = keep the controller setting (default: asis)"),
@@ -1206,7 +1211,7 @@ server.tool("rws_start_program", "MOVES THE ROBOT. Start RAPID execution from th
   }
 );
 
-server.tool("rws_stop_program", "MODIFIES THE EXECUTION STATE. Stop RAPID execution via RWS (normal program stop, not a safety stop). Sent directly; sent again with write access (RobotWare 8 control station, RobotWare 6 mastership) only if the controller asks for it.", {},
+server.tool("rws_stop_program", "MODIFIES THE EXECUTION STATE. Stop RAPID execution via RWS (normal program stop, not a safety stop). Sent directly; sent again with write access (mastership on RobotWare 6 / 7, control station on RobotWare 8) only if the controller asks for it.", {},
   async () => { try {
     await postWithAccessFallback("/rw/rapid/execution/stop", "/rw/rapid/execution?action=stop",
       { stopmode: "stop", usetsp: "normal" });
@@ -1227,7 +1232,7 @@ server.tool("rws_stop_program", "MODIFIES THE EXECUTION STATE. Stop RAPID execut
   } catch (e: any) { return err(await explainControllerRefusal(e)); } }
 );
 
-server.tool("rws_reset_pp", "MODIFIES THE PROGRAM POINTER. Reset the program pointer of ALL normal tasks to main via RWS. Execution must be stopped. Leaving a routine that has an UNDO handler runs it. Write access: remote control station (RobotWare 8) or mastership (RobotWare 6).",
+server.tool("rws_reset_pp", "MODIFIES THE PROGRAM POINTER. Reset the program pointer of ALL normal tasks to main via RWS. Execution must be stopped. Leaving a routine that has an UNDO handler runs it. Write access: mastership (RobotWare 6 / 7) or remote control station (RobotWare 8).",
   { task: z.string().optional().describe("Task whose new program pointer is reported (default: T_ROB1)") },
   async ({ task }) => { try {
     await withRapidWriteAccess(() => rwsPostAction(
@@ -1236,7 +1241,7 @@ server.tool("rws_reset_pp", "MODIFIES THE PROGRAM POINTER. Reset the program poi
   } catch (e: any) { return err(await explainControllerRefusal(e)); } }
 );
 
-server.tool("rws_set_pp_routine", "MODIFIES THE PROGRAM POINTER. Set the program pointer of a task to the start of a routine without parameters, like 'PP to Routine', via RWS. Does not start execution (use rws_start_program). Execution must be stopped. Leaving a routine that has an UNDO handler runs it. Write access: remote control station (RobotWare 8) or mastership (RobotWare 6).",
+server.tool("rws_set_pp_routine", "MODIFIES THE PROGRAM POINTER. Set the program pointer of a task to the start of a routine without parameters, like 'PP to Routine', via RWS. Does not start execution (use rws_start_program). Execution must be stopped. Leaving a routine that has an UNDO handler runs it. Write access: mastership (RobotWare 6 / 7) or remote control station (RobotWare 8).",
   {
     task: z.string().min(1).describe("Task, e.g. 'T_ROB1'"),
     module: z.string().min(1).describe("Module that contains the routine"),
@@ -1373,19 +1378,21 @@ server.tool("rws_unload_module", "MODIFIES THE RAPID PROGRAM. Unload (delete) a 
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_save_program", "Save entire RAPID program to a directory on the controller via RWS",
+server.tool("rws_save_program", "Save the RAPID program of a task to a directory on the controller via RWS (RobotWare 6, 7 and 8). Sent directly; sent again with write access only if the controller asks for it.",
   {
     task: z.string().describe("Task name, e.g. 'T_ROB1'"),
     path: z.string().describe("Directory path on controller, e.g. '$HOME/mybackup'"),
   },
   async ({ task, path: savePath }) => { try {
     const safePath = validateControllerPath(savePath + "/program");
-    const r = await rwsPostForm(`/rw/rapid/tasks/${task}/program?action=save`, { path: safePath });
+    const t = encodeURIComponent(task);
+    const r = await postWithAccessFallback(`/rw/rapid/tasks/${t}/program/save`, `/rw/rapid/tasks/${t}/program?action=save`,
+      { path: safePath });
     return ok({ result: r.status === 204 ? `Program saved to ${safePath}` : r.body });
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_load_program", "Load a RAPID program from the controller filesystem via RWS",
+server.tool("rws_load_program", "MODIFIES THE RAPID PROGRAM. Load a RAPID program (.pgf) from the controller filesystem via RWS, replacing the task's program by default. Write access: mastership (RobotWare 6 / 7) or remote control station (RobotWare 8).",
   {
     task: z.string().describe("Task name, e.g. 'T_ROB1'"),
     progpath: z.string().describe("Program file path, e.g. '$HOME/myprog.pgf'"),
@@ -1393,22 +1400,22 @@ server.tool("rws_load_program", "Load a RAPID program from the controller filesy
   },
   async ({ task, progpath, loadmode }) => { try {
     const safePath = validateControllerPath(progpath);
-    const r = await rwsPostForm(`/rw/rapid/tasks/${task}/program?action=loadprog`, {
-      progpath: safePath,
-      loadmode: loadmode || "replace",
-    });
+    const t = encodeURIComponent(task);
+    const r = await withRapidWriteAccess(() => rwsPostAction(
+      `/rw/rapid/tasks/${t}/program/load`, `/rw/rapid/tasks/${t}/program?action=loadprog`,
+      { progpath: safePath, loadmode: loadmode || "replace" }));
     return ok({ result: r.status === 204 ? `Program loaded from ${safePath}` : r.body });
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_restart_controller", "Restart the robot controller via RWS (warm-start, resets RAPID)",
+server.tool("rws_restart_controller", "RESTARTS THE CONTROLLER: ask the user first. Execution stops and RWS is unavailable for a while (a virtual controller takes about 30 s to 1 min). warm = normal restart (saves the state, applies changed system parameters, e.g. new I/O signals); reset_rapid = restart and DISCARD the RAPID program and data (system parameters kept). RobotWare 6: POST /ctrl; RobotWare 7 / 8: POST /ctrl/restart with write access (mastership on 7, control station on 8).",
   {
-    mode: z.enum(["warm", "cold"]).optional().describe("Restart mode: warm (keep system params) or cold (full restart). Default: warm."),
+    mode: z.enum(["warm", "reset_rapid"]).optional().describe("warm (default) or reset_rapid (loses the RAPID program and data)"),
   },
   async ({ mode }) => { try {
-    const restartMode = mode || "warm";
-    const r = await rws("POST", `/rw/panel/ctrlstate?action=${restartMode}start`);
-    return ok({ result: r.status === 204 ? `Controller ${restartMode}-started` : r.body });
+    const restartMode = mode ?? "warm";
+    const r = await rwsRestartController(restartMode === "reset_rapid" ? "pstart" : "restart");
+    return ok({ result: `Restart (${restartMode}) requested (${r.status})`, note: "Wait until RWS answers again (e.g. rws_controller_status) before the next request." });
   } catch (e: any) { return err(e); } }
 );
 
@@ -1417,7 +1424,7 @@ server.tool("rws_restart_controller", "Restart the robot controller via RWS (war
 server.tool("rws_read_variable", "Read a RAPID variable's live runtime value via RWS",
   { task: z.string(), module: z.string(), variable: z.string() },
   async ({ task, module, variable }) => { try {
-    const r = await rws(`/rw/rapid/symbol/RAPID/${task}/${module}/${variable}/data`);
+    const r = await rws(await rwsSymbolDataPath(task, variable, module));
     return ok({ variable, value: rwsExtract(r.body, "value") || r.body });
   } catch (e: any) { return err(e); } }
 );
@@ -1471,16 +1478,16 @@ server.tool("rws_read_io", "Read a single I/O signal via RWS",
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_write_io", "Set an I/O signal value via RWS",
+server.tool("rws_write_io", "Set an I/O signal value via RWS (RobotWare 6, 7 and 8)",
   { signal: z.string(), value: z.number() },
   async ({ signal, value }) => { try {
-    const r = await rws("POST", `/rw/iosystem/signals/${signal}/set-value`,
-      `lvalue=${value}`, "application/x-www-form-urlencoded;v=2.0");
+    const r = await rwsPostAction(`/rw/iosystem/signals/${signal}/set-value`,
+      `/rw/iosystem/signals/${signal}?action=set`, { lvalue: String(value) });
     return ok({ result: r.status === 204 ? `${signal} = ${value}` : r.body });
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_create_signals", "MODIFIES THE CONTROLLER CONFIGURATION. Create I/O signals (EIO_SIGNAL instances) through RWS, registering as a remote control station for write access (RobotWare 8). Only missing signals are created; existing ones are left unchanged. The controller must be restarted before the new signals can be used.",
+server.tool("rws_create_signals", "MODIFIES THE CONTROLLER CONFIGURATION. Create I/O signals (EIO_SIGNAL instances) through RWS, with write access (mastership on RobotWare 6 / 7, remote control station on RobotWare 8). Only missing signals are created; existing ones are left unchanged. The controller must be restarted before the new signals can be used.",
   {
     signals: z.array(z.object({
       name: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,31}$/).describe("Signal name"),
@@ -1499,16 +1506,12 @@ server.tool("rws_create_signals", "MODIFIES THE CONTROLLER CONFIGURATION. Create
     await withWriteAccess(async () => {
       for (const s of signals) {
         if (await exists(s.name)) { existing.push(s.name); continue; }
-        await rwsPostForm("/rw/cfg/EIO/EIO_SIGNAL/instances/create-default", { name: s.name });
-        const attrs: Record<string, string> = {
-          SignalType: `[${s.type ?? "DO"},1]`,
-          Access: `[${s.access ?? "All"},1]`,
-        };
-        if (s.device) attrs.Device = `[${s.device},1]`;
-        await rwsPostForm(path(s.name), attrs);
+        const attrs: Record<string, string> = { SignalType: s.type ?? "DO", Access: s.access ?? "All" };
+        if (s.device) attrs.Device = s.device;
+        await rwsCfgCreateInstance("EIO", "EIO_SIGNAL", s.name, attrs);
         created.push(s.name);
       }
-    });
+    }, "cfg");
     return ok({ created, existing, note: created.length ? "Restart the controller to use the new signals." : "Nothing created." });
   } catch (e: any) { return err(e); } }
 );
@@ -1522,11 +1525,11 @@ server.tool("rws_get_speed_override", "Get speed override percentage via RWS", {
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_set_speed_override", "Set speed override (0-100%) via RWS",
+server.tool("rws_set_speed_override", "Set speed override (0-100%) via RWS (RobotWare 6, 7 and 8). Sent directly; sent again with write access only if the controller asks for it.",
   { speed: z.number().min(0).max(100) },
   async ({ speed }) => { try {
-    const r = await rws("POST", "/rw/panel/speedratio?action=setspeedratio",
-      `speed-ratio=${speed}`, "application/x-www-form-urlencoded");
+    const r = await postWithAccessFallback("/rw/panel/speedratio", "/rw/panel/speedratio?action=setspeedratio",
+      { "speed-ratio": String(speed) });
     return ok({ result: r.status === 204 ? `Speed ${speed}%` : r.body });
   } catch (e: any) { return err(e); } }
 );
@@ -1574,19 +1577,21 @@ server.tool("rws_write_file", "Write a file to controller filesystem via RWS",
 
 // ── Mastership (RWS) ────────────────────────────────────────
 
-server.tool("rws_request_mastership", "Request mastership (needed for writes)",
+server.tool("rws_request_mastership", "Request mastership and KEEP it until rws_release_mastership (RobotWare 6 and 7 only; RobotWare 8 has no mastership). Not needed for the rws_* write tools, which take write access themselves. RobotWare 7 has two domains: rapid and cfg both map to 'edit', motion to 'motion'.",
   { domain: z.enum(["rapid", "cfg", "motion"]).optional() },
   async ({ domain }) => { try {
-    const r = await rws("POST", `/rw/mastership/${domain || "rapid"}?action=request`);
-    return ok({ result: r.status === 204 ? "Mastership acquired" : r.body });
+    await mastershipRequest(domain ?? "rapid");
+    return ok({ result: `Mastership (${domain ?? "rapid"}) acquired: release it with rws_release_mastership` });
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_release_mastership", "Release mastership",
+server.tool("rws_release_mastership", "Release mastership taken with rws_request_mastership (RobotWare 6 and 7)",
   { domain: z.enum(["rapid", "cfg", "motion"]).optional() },
   async ({ domain }) => { try {
-    const r = await rws("POST", `/rw/mastership/${domain || "rapid"}?action=release`);
-    return ok({ result: r.status === 204 ? "Mastership released" : r.body });
+    const rw = await rwInfo();
+    if (rw.major >= 8) throw new Error(`RobotWare ${rw.version} has no mastership.`);
+    await mastershipRelease(domain ?? "rapid");
+    return ok({ result: `Mastership (${domain ?? "rapid"}) released` });
   } catch (e: any) { return err(e); } }
 );
 
