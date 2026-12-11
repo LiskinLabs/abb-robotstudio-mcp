@@ -1415,7 +1415,8 @@ server.tool("rws_restart_controller", "RESTARTS THE CONTROLLER: ask the user fir
   async ({ mode }) => { try {
     const restartMode = mode ?? "warm";
     const r = await rwsRestartController(restartMode === "reset_rapid" ? "pstart" : "restart");
-    return ok({ result: `Restart (${restartMode}) requested (${r.status})`, note: "Wait until RWS answers again (e.g. rws_controller_status) before the next request." });
+    return ok({ result: `Restart (${restartMode}) requested (${r.status})`, note: "Wait until RWS answers again (e.g. rws_controller_status) before the next request." +
+      (rwsIsLocal() ? " A RobotStudio virtual controller may come back on ANOTHER port: if it does not answer, find its new URL (RobotStudio instance discovery, or rws_set_controller_url)." : "") });
   } catch (e: any) { return err(e); } }
 );
 

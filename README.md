@@ -21,7 +21,7 @@ The RobotWare version is read once per controller (`GET /rw/system`, field `rwve
 | 7 (OmniCore) | 2.0 | in the path (`…/loadmod`) | mastership `/rw/mastership/{edit\|motion}/request` | `POST /ctrl/restart` with mastership |
 | 8 | 2.0 | in the path | remote control station (`/rw/controlstation/…`) | `POST /ctrl/restart` with write access |
 
-Tested on virtual controllers: **RobotWare 7.21** (2026-12-11: module write/unload, variables, program pointer, I/O, signal creation, restart, speed override, mastership; motors and program start not tried). RobotWare 8.0.1: write access, signal creation and restart were tried before this change, not yet with it. **RobotWare 6 (RWS 1): implemented from ABB's RWS 1.0 documentation, not tested.**
+Tested on virtual controllers: **RobotWare 7.21** (2026-12-11: module write/unload, variables, program pointer, I/O, signal creation, restart, speed override, mastership; motors and program start not tried). **RobotWare 8.0.1** (2026-12-11: the same, plus the refusal of rws_request_mastership; after a restart the virtual controller came back on another port). **RobotWare 6 (RWS 1): implemented from ABB's RWS 1.0 documentation, not tested.**
 
 > **Installation guide (French): [INSTALLATION.md](INSTALLATION.md)** — prerequisites, build, add-in install, Claude Desktop / Claude Code configuration, troubleshooting.
 
