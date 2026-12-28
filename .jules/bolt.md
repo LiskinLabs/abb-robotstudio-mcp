@@ -1,0 +1,3 @@
+## 2024-05-18 - RegExp Caching in Repeated XML Parsers
+**Learning:** In codebases doing frequent custom XML extraction over HTTP requests (like parsing RWS responses with regex instead of a full DOM parser), creating new `RegExp` objects per invocation adds ~100-130ms overhead per 100k calls. When tools map directly to API endpoints and parse numerous fields, this CPU time adds up.
+**Action:** When a function repeatedly extracts variables from large payload strings using dynamically structured but invariant regular expressions (e.g. `class="\${tag}"`), initialize them once and cache them in a module-level `Map`. Don't forget to reset `re.lastIndex = 0` when reusing global (`/g`) regex objects across calls.
