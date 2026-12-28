@@ -18,7 +18,56 @@ const ALLOWED_HOSTS = new Set([
   "192.168.125.1",   // Real ABB controller (known IP in .mcp.json)
 ]);
 
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
 export function getRwsUrl(): string { return _rwsUrl; }
+
+/**
+ * Returns true if the target RWS URL points to a local virtual controller (localhost / loopback).
+ */
+export function isLocalControllerUrl(url: string = _rwsUrl): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return LOCAL_HOSTS.has(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Returns true if the target RWS URL points to a non-local (real physical) controller.
+ */
+export function isRealControllerTarget(url: string = _rwsUrl): boolean {
+  return !isLocalControllerUrl(url);
+}
+
+/**
+ * Real-controller write/motion commands are blocked by default.
+ * Engineer must explicitly set ABB_ALLOW_REAL_ROBOT_CONTROL=true to unlock.
+ */
+export function isRealRobotControlAllowed(): boolean {
+  return process.env.ABB_ALLOW_REAL_ROBOT_CONTROL === "true";
+}
+
+/**
+ * Safety bypass flags (force=true / skipValidation=true) are disabled by default.
+ * Engineer must explicitly set ABB_ALLOW_SAFETY_OVERRIDE=true (virtual controllers only).
+ */
+export function isSafetyOverrideAllowed(): boolean {
+  return process.env.ABB_ALLOW_SAFETY_OVERRIDE === "true";
+}
+
+/**
+ * Maximum permitted speed override (%) on real physical controllers.
+ * Defaults to 25% for safe commissioning; configurable via ABB_MAX_REAL_SPEED_OVERRIDE (1..100).
+ */
+export function getMaxRealSpeedOverride(): number {
+  const raw = process.env.ABB_MAX_REAL_SPEED_OVERRIDE;
+  if (!raw) return 25;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return 25;
+  return Math.max(1, Math.min(100, Math.round(parsed)));
+}
 
 export function setRwsUrl(url: string): void {
   const trimmed = url.trim().replace(/\/+$/, "");

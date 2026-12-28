@@ -12,14 +12,24 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { BRIDGE_URL, getRwsUrl, setRwsUrl, LARGE_MODULE_THRESHOLD } from "./config.js";
+import {
+  BRIDGE_URL, getRwsUrl, setRwsUrl, LARGE_MODULE_THRESHOLD,
+  isRealControllerTarget, isRealRobotControlAllowed, getMaxRealSpeedOverride,
+} from "./config.js";
 import { bridge } from "./bridge-client.js";
 import {
   rws, rwsExtract, rwsExtractAll, rwsPostForm,
   resetRwsSession, mastershipRequest, mastershipRelease,
 } from "./rws-client.js";
 import { validateRapidCode } from "./rapid-validator.js";
-import { checkSimulationSafety, checkExecutionSafety } from "./safety-guard.js";
+import {
+  checkSimulationSafety,
+  checkExecutionSafety,
+  validateControllerPath,
+  assertRealControllerWriteAllowed,
+  assertSafetyOverrideAllowed,
+  validateSpeedOverride,
+} from "./safety-guard.js";
 
 // ── Helpers ──────────────────────────────────────────────────
 
@@ -38,8 +48,15 @@ function err(e: any, context?: string) {
 
 // ── RAPID Validation Helper ──────────────────────────────────
 
-function validateOrReject(code: string, skipValidation?: boolean): { valid: true } | { valid: false; error: any } {
-  if (skipValidation) return { valid: true };
+function validateOrReject(
+  code: string,
+  skipValidation?: boolean,
+  targetUrl: string = "http://localhost:80"
+): { valid: true } | { valid: false; error: any } {
+  if (skipValidation) {
+    assertSafetyOverrideAllowed("skipValidation", targetUrl);
+    return { valid: true };
+  }
   const v = validateRapidCode(code);
   if (!v.valid) {
     return {
@@ -49,7 +66,7 @@ function validateOrReject(code: string, skipValidation?: boolean): { valid: true
         validationErrors: v.errors,
         warnings: v.warnings,
         lineCount: v.lineCount,
-        hint: "Set skipValidation=true to bypass this check",
+        hint: "Fix the RAPID syntax errors before uploading.",
       },
     };
   }
@@ -249,16 +266,18 @@ server.tool("rs_controller_status", "Get controller state via SDK (systemState, 
 
 // ── rs_start_simulation (ENHANCED: safety guard) ──
 
-server.tool("rs_start_simulation", "Start RobotStudio simulation (Play). Blocks if RAPID errors detected — use force=true to override.",
+server.tool("rs_start_simulation", "Start RobotStudio simulation (Play). Blocks if RAPID errors are detected.",
   {
-    force: z.boolean().optional().describe("Skip safety check and force start even with errors (default: false)"),
+    force: z.boolean().optional().describe("Override safety check (requires ABB_ALLOW_SAFETY_OVERRIDE=true, virtual simulation only)"),
   },
   async ({ force }) => { try {
-    if (!force) {
+    if (force) {
+      assertSafetyOverrideAllowed("force");
+    } else {
       const safety = await checkSimulationSafety();
       if (!safety.safe) {
         return err(
-          new Error(`Safety check blocked simulation: ${safety.reason}\nHint: Set force=true to override`),
+          new Error(`Safety check blocked simulation: ${safety.reason}`),
           "SafetyGuard"
         );
       }
@@ -386,7 +405,7 @@ server.tool("rs_check_safety", "Check if it is safe to start simulation (no RAPI
 
 // ── NEW: Runtime URL Switching ───────────────────────────────
 
-server.tool("rws_set_controller_url", "Switch RWS target controller at runtime (virtual ↔ real, no restart needed)",
+server.tool("rws_set_controller_url", "Switch RWS target controller at runtime (virtual ↔ real). Real controllers remain read-only unless ABB_ALLOW_REAL_ROBOT_CONTROL=true.",
   {
     url: z.string().describe("New controller URL, e.g. 'http://localhost:80' (virtual) or 'http://192.168.125.1:80' (real)"),
   },
@@ -395,7 +414,15 @@ server.tool("rws_set_controller_url", "Switch RWS target controller at runtime (
     setRwsUrl(url);
     resetRwsSession(); // force fresh auth for new controller
     const current = getRwsUrl();
-    return ok({ previous, current, message: `Controller URL changed: ${previous} → ${current}` });
+    const isReal = isRealControllerTarget(current);
+    return ok({
+      previous,
+      current,
+      targetType: isReal ? "real_controller" : "virtual_controller",
+      writeControlAllowed: !isReal || isRealRobotControlAllowed(),
+      maxSpeedOverride: isReal ? getMaxRealSpeedOverride() : 100,
+      message: `Controller URL changed: ${previous} → ${current}`,
+    });
   } catch (e: any) { return err(e); } }
 );
 
@@ -417,9 +444,12 @@ server.tool("rws_controller_status", "Get controller state via RWS (opmode, moto
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_set_motors", "Turn motors on/off via RWS (real controller command)",
+server.tool("rws_set_motors", "Turn motors on/off via RWS (turning motors ON on a real controller requires ABB_ALLOW_REAL_ROBOT_CONTROL=true; OFF is always allowed)",
   { state: z.enum(["on", "off"]) },
   async ({ state }) => { try {
+    if (state === "on") {
+      assertRealControllerWriteAllowed("rws_set_motors(on)");
+    }
     const r = await rws("POST", "/rw/panel/ctrlstate?action=setctrlstate",
       `ctrl-state=motor${state}`, "application/x-www-form-urlencoded");
     return ok({ result: r.status === 204 ? `Motors ${state}` : r.body });
@@ -430,17 +460,20 @@ server.tool("rws_set_motors", "Turn motors on/off via RWS (real controller comma
 
 // ── rws_start_program (ENHANCED: safety guard) ──
 
-server.tool("rws_start_program", "Start RAPID execution on the controller via RWS. Blocks if errors detected — use force=true to override.",
+server.tool("rws_start_program", "Start RAPID execution on the controller via RWS. Blocks if errors or unsafe states are detected.",
   {
     mode: z.enum(["continue", "reset"]).optional(),
-    force: z.boolean().optional().describe("Skip safety check and force start even with errors (default: false)"),
+    force: z.boolean().optional().describe("Override safety check (virtual controller only; requires ABB_ALLOW_SAFETY_OVERRIDE=true)"),
   },
   async ({ mode, force }) => { try {
-    if (!force) {
+    assertRealControllerWriteAllowed("rws_start_program");
+    if (force) {
+      assertSafetyOverrideAllowed("force", getRwsUrl());
+    } else {
       const safety = await checkExecutionSafety();
       if (!safety.safe) {
         return err(
-          new Error(`Safety check blocked execution: ${safety.reason}\nHint: Set force=true to override`),
+          new Error(`Safety check blocked execution: ${safety.reason}`),
           "SafetyGuard"
         );
       }
@@ -452,7 +485,7 @@ server.tool("rws_start_program", "Start RAPID execution on the controller via RW
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_stop_program", "Stop RAPID execution via RWS", {},
+server.tool("rws_stop_program", "Stop RAPID execution via RWS (always allowed as fail-safe)", {},
   async () => { try {
     const r = await rws("POST", "/rw/rapid/execution?action=stop",
       "stopmode=stop&usetsp=normal", "application/x-www-form-urlencoded");
@@ -462,6 +495,7 @@ server.tool("rws_stop_program", "Stop RAPID execution via RWS", {},
 
 server.tool("rws_reset_pp", "Reset RAPID program pointer via RWS", {},
   async () => { try {
+    assertRealControllerWriteAllowed("rws_reset_pp");
     const r = await rws("POST", "/rw/rapid/execution?action=resetpp");
     return ok({ result: r.status === 204 ? "PP reset" : r.body });
   } catch (e: any) { return err(e); } }
@@ -509,11 +543,12 @@ server.tool("rws_read_module", "Read RAPID module text via RWS",
 server.tool("rws_write_module", "Write RAPID module text via RWS (auto-mastership). Validates RAPID syntax before upload.",
   {
     task: z.string(), module: z.string(), code: z.string(),
-    skipValidation: z.boolean().optional().describe("Skip RAPID syntax validation (default: false)"),
+    skipValidation: z.boolean().optional().describe("Skip RAPID syntax validation (virtual controller only; requires ABB_ALLOW_SAFETY_OVERRIDE=true)"),
   },
   async ({ task, module, code, skipValidation }) => { try {
+    assertRealControllerWriteAllowed("rws_write_module");
     // Validate RAPID syntax first
-    const v = validateOrReject(code, skipValidation);
+    const v = validateOrReject(code, skipValidation, getRwsUrl());
     if (!v.valid) return err(new Error(JSON.stringify(v.error, null, 2)), "RAPID Validation");
 
     await mastershipRequest("rapid");
@@ -526,30 +561,16 @@ server.tool("rws_write_module", "Write RAPID module text via RWS (auto-mastershi
   } catch (e: any) { return err(e); } }
 );
 
-// ── NEW: RWS Load/Unload Module from File ──────────────────
+// ── RWS Load/Unload Module from File (uses safety-guard.validateControllerPath) ──
 
-function validateControllerPath(filepath: string): string {
-  // Block path traversal
-  if (filepath.includes("..")) {
-    throw new Error(`Path traversal blocked: ".." not allowed in "${filepath}"`);
-  }
-  // Must start with $HOME, $SYSTEM, or $TEMP followed by alphanumeric/underscore/hyphen path segments
-  // Dot allowed only in filenames (not as segment), slash as separator
-  if (!/^\$(?:HOME|SYSTEM|TEMP)(?:\/[a-zA-Z0-9_\-]+)*\/[a-zA-Z0-9_\-\.]+$/i.test(filepath)) {
-    throw new Error(
-      `Invalid controller path: "${filepath}". Must start with $HOME, $SYSTEM, or $TEMP.`
-    );
-  }
-  return filepath;
-}
-
-server.tool("rws_load_module_from_file", "Load a RAPID module from a file on the controller filesystem via RWS",
+server.tool("rws_load_module_from_file", "Load a RAPID module from a file on the controller filesystem via RWS ($HOME or $TEMP only)",
   {
     task: z.string().describe("Task name, e.g. 'T_ROB1'"),
     filepath: z.string().describe("Path on controller, e.g. '$HOME/my_module.mod'"),
     replace: z.boolean().optional().describe("Replace existing module (default: true)"),
   },
   async ({ task, filepath, replace }) => { try {
+    assertRealControllerWriteAllowed("rws_load_module_from_file");
     const safePath = validateControllerPath(filepath);
     await mastershipRequest("rapid");
     try {
@@ -568,6 +589,7 @@ server.tool("rws_unload_module", "Unload (delete) a RAPID module from a task via
     module: z.string().describe("Module name to unload"),
   },
   async ({ task, module }) => { try {
+    assertRealControllerWriteAllowed("rws_unload_module");
     await mastershipRequest("rapid");
     try {
       const r = await rwsPostForm(`/rw/rapid/tasks/${task}?action=unloadmod`, { module });
@@ -588,13 +610,14 @@ server.tool("rws_save_program", "Save entire RAPID program to a directory on the
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_load_program", "Load a RAPID program from the controller filesystem via RWS",
+server.tool("rws_load_program", "Load a RAPID program from the controller filesystem via RWS ($HOME or $TEMP only)",
   {
     task: z.string().describe("Task name, e.g. 'T_ROB1'"),
     progpath: z.string().describe("Program file path, e.g. '$HOME/myprog.pgf'"),
     loadmode: z.enum(["add", "replace"]).optional().describe("Load mode (default: replace)"),
   },
   async ({ task, progpath, loadmode }) => { try {
+    assertRealControllerWriteAllowed("rws_load_program");
     const safePath = validateControllerPath(progpath);
     const r = await rwsPostForm(`/rw/rapid/tasks/${task}/program?action=loadprog`, {
       progpath: safePath,
@@ -609,6 +632,7 @@ server.tool("rws_restart_controller", "Restart the robot controller via RWS (war
     mode: z.enum(["warm", "cold"]).optional().describe("Restart mode: warm (keep system params) or cold (full restart). Default: warm."),
   },
   async ({ mode }) => { try {
+    assertRealControllerWriteAllowed("rws_restart_controller");
     const restartMode = mode || "warm";
     const r = await rws("POST", `/rw/panel/ctrlstate?action=${restartMode}start`);
     return ok({ result: r.status === 204 ? `Controller ${restartMode}-started` : r.body });
@@ -628,6 +652,7 @@ server.tool("rws_read_variable", "Read a RAPID variable's live runtime value via
 server.tool("rws_write_variable", "Write a RAPID variable's live value via RWS",
   { task: z.string(), module: z.string(), variable: z.string(), value: z.string() },
   async ({ task, module, variable, value }) => { try {
+    assertRealControllerWriteAllowed("rws_write_variable");
     await mastershipRequest("rapid");
     try {
       const r = await rws("POST",
@@ -682,6 +707,7 @@ server.tool("rws_read_io", "Read a single I/O signal via RWS",
 server.tool("rws_write_io", "Set an I/O signal value via RWS",
   { signal: z.string(), value: z.number() },
   async ({ signal, value }) => { try {
+    assertRealControllerWriteAllowed("rws_write_io");
     const r = await rws("POST", `/rw/iosystem/signals/${signal}/set-value`,
       `lvalue=${value}`, "application/x-www-form-urlencoded;v=2.0");
     return ok({ result: r.status === 204 ? `${signal} = ${value}` : r.body });
@@ -697,12 +723,14 @@ server.tool("rws_get_speed_override", "Get speed override percentage via RWS", {
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_set_speed_override", "Set speed override (0-100%) via RWS",
+server.tool("rws_set_speed_override", "Set speed override (0-100% on virtual; capped at ABB_MAX_REAL_SPEED_OVERRIDE default 25% on real controllers)",
   { speed: z.number().min(0).max(100) },
   async ({ speed }) => { try {
+    assertRealControllerWriteAllowed("rws_set_speed_override");
+    const safeSpeed = validateSpeedOverride(speed, getRwsUrl());
     const r = await rws("POST", "/rw/panel/speedratio?action=setspeedratio",
-      `speed-ratio=${speed}`, "application/x-www-form-urlencoded");
-    return ok({ result: r.status === 204 ? `Speed ${speed}%` : r.body });
+      `speed-ratio=${safeSpeed}`, "application/x-www-form-urlencoded");
+    return ok({ result: r.status === 204 ? `Speed ${safeSpeed}%` : r.body });
   } catch (e: any) { return err(e); } }
 );
 
@@ -743,9 +771,10 @@ server.tool("rws_read_file", "Read a file from controller filesystem via RWS",
   } catch (e: any) { return err(e); } }
 );
 
-server.tool("rws_write_file", "Write a file to controller filesystem via RWS",
+server.tool("rws_write_file", "Write a file to controller filesystem via RWS ($HOME or $TEMP only)",
   { path: z.string(), content: z.string() },
   async ({ path, content }) => { try {
+    assertRealControllerWriteAllowed("rws_write_file");
     const safePath = validateControllerPath(path);
     const r = await rws("PUT", `/fileservice/${encodeURIComponent(safePath)}`, content, "text/plain");
     return ok({ result: r.status <= 204 ? `Written to ${safePath}` : r.body });
@@ -757,6 +786,7 @@ server.tool("rws_write_file", "Write a file to controller filesystem via RWS",
 server.tool("rws_request_mastership", "Request mastership (needed for writes)",
   { domain: z.enum(["rapid", "cfg", "motion"]).optional() },
   async ({ domain }) => { try {
+    assertRealControllerWriteAllowed("rws_request_mastership");
     const r = await rws("POST", `/rw/mastership/${domain || "rapid"}?action=request`);
     return ok({ result: r.status === 204 ? "Mastership acquired" : r.body });
   } catch (e: any) { return err(e); } }

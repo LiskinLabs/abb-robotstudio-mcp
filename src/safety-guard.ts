@@ -7,12 +7,20 @@
 
 import { bridge } from "./bridge-client.js";
 import { rws, rwsExtract } from "./rws-client.js";
+import {
+  getRwsUrl,
+  isRealControllerTarget,
+  isRealRobotControlAllowed,
+  isSafetyOverrideAllowed,
+  getMaxRealSpeedOverride,
+} from "./config.js";
 
 export interface SafetyCheckResult {
   safe: boolean;
   reason?: string;
   details: {
     controllerState?: string;
+    operatingMode?: string;
     executionState?: string;
     simulationState?: string;
     errorCount?: number;
@@ -23,6 +31,61 @@ export interface SafetyCheckResult {
       type: string;
     }>;
   };
+}
+
+/**
+ * Block mutating or motion commands on real physical controllers unless explicitly unlocked
+ * by the engineer via ABB_ALLOW_REAL_ROBOT_CONTROL=true.
+ */
+export function assertRealControllerWriteAllowed(action: string, url: string = getRwsUrl()): void {
+  if (isRealControllerTarget(url) && !isRealRobotControlAllowed()) {
+    throw new Error(
+      `SafetyGuard blocked "${action}" on real robot controller (${url}). ` +
+      `Real-controller writes/motion are disabled by default. ` +
+      `An engineer must explicitly set ABB_ALLOW_REAL_ROBOT_CONTROL=true to allow physical controller control.`
+    );
+  }
+}
+
+/**
+ * Restrict safety override flags (force=true / skipValidation=true).
+ * Strictly forbidden on real controllers; requires ABB_ALLOW_SAFETY_OVERRIDE=true even on virtual controllers.
+ */
+export function assertSafetyOverrideAllowed(
+  flagName: "force" | "skipValidation",
+  url: string = "http://localhost:80"
+): void {
+  if (isRealControllerTarget(url)) {
+    throw new Error(
+      `SafetyGuard: "${flagName}=true" is strictly forbidden on real robot controllers (${url}).`
+    );
+  }
+  if (!isSafetyOverrideAllowed()) {
+    throw new Error(
+      `SafetyGuard: "${flagName}=true" is disabled by default. ` +
+      `Fix the underlying errors instead, or have an engineer set ABB_ALLOW_SAFETY_OVERRIDE=true for virtual simulation.`
+    );
+  }
+}
+
+/**
+ * Enforce speed override safety limits.
+ * Real controllers are capped at ABB_MAX_REAL_SPEED_OVERRIDE (default 25%).
+ */
+export function validateSpeedOverride(speed: number, url: string = getRwsUrl()): number {
+  if (!Number.isFinite(speed) || speed < 0 || speed > 100) {
+    throw new Error(`Invalid speed override "${speed}" — must be between 0 and 100%.`);
+  }
+  if (isRealControllerTarget(url)) {
+    const maxAllowed = getMaxRealSpeedOverride();
+    if (speed > maxAllowed) {
+      throw new Error(
+        `SafetyGuard blocked speed override ${speed}% on real controller (${url}): ` +
+        `exceeds commissioning limit of ${maxAllowed}% (ABB_MAX_REAL_SPEED_OVERRIDE).`
+      );
+    }
+  }
+  return speed;
 }
 
 /**
@@ -73,20 +136,31 @@ export async function checkSimulationSafety(): Promise<SafetyCheckResult> {
 }
 
 /**
- * Check safety before starting program on a real controller via RWS.
- * More thorough — checks controller state, execution state, and event log.
+ * Check safety before starting program on a controller via RWS.
+ * Checks controller state, operating mode, execution state, and event log.
  */
 export async function checkExecutionSafety(): Promise<SafetyCheckResult> {
   const details: SafetyCheckResult["details"] = {};
 
   try {
-    // Check controller state
-    const panel = await rws("/rw/panel/ctrlstate");
+    // Check controller state, operating mode, and execution state
+    const [panel, opmode, exec] = await Promise.all([
+      rws("/rw/panel/ctrlstate"),
+      rws("/rw/panel/opmode"),
+      rws("/rw/rapid/execution"),
+    ]);
     details.controllerState = rwsExtract(panel.body, "ctrlstate");
-
-    // Check execution state
-    const exec = await rws("/rw/rapid/execution");
+    details.operatingMode = rwsExtract(opmode.body, "opmode");
     details.executionState = rwsExtract(exec.body, "ctrlexecstate");
+
+    const unsafeStates = new Set(["emergencystop", "emergencystopreset", "guardstop", "sysfail", "init"]);
+    if (details.controllerState && unsafeStates.has(details.controllerState.toLowerCase())) {
+      return {
+        safe: false,
+        reason: `Controller is in unsafe state "${details.controllerState}"`,
+        details,
+      };
+    }
 
     if (details.executionState === "running") {
       return {
@@ -127,8 +201,8 @@ export async function checkExecutionSafety(): Promise<SafetyCheckResult> {
 }
 
 /**
- * Validate and sanitize controller filesystem path to prevent path traversal.
- * Allowed roots: $HOME, $TEMP, or relative path without .. traversal.
+ * Validate and sanitize controller filesystem path to prevent path traversal and $SYSTEM access.
+ * Allowed roots: $HOME or $TEMP (with optional clean forward-slash segments).
  */
 export function validateControllerPath(path: string): string {
   if (!path || typeof path !== "string") {
@@ -138,10 +212,15 @@ export function validateControllerPath(path: string): string {
   if (trimmed.includes("..") || trimmed.includes("\\")) {
     throw new Error(`Invalid path "${path}" — directory traversal is strictly forbidden`);
   }
-  // Disallow hidden attempts to access system internal roots unless explicitly permitted
+  // Strictly forbid $SYSTEM / /SYSTEM critical controller partitions
   const upper = trimmed.toUpperCase();
   if (upper.startsWith("$SYSTEM") || upper.startsWith("/SYSTEM")) {
     throw new Error(`Access to $SYSTEM root is forbidden for safety: "${path}"`);
+  }
+  if (!/^\$(?:HOME|TEMP)(?:\/[a-zA-Z0-9_\-\.]+)*$/i.test(trimmed)) {
+    throw new Error(
+      `Invalid controller path "${path}" — must start with $HOME or $TEMP and contain only safe path segments.`
+    );
   }
   return trimmed;
 }
