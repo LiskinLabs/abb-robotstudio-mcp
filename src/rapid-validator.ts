@@ -39,6 +39,11 @@ export interface RapidValidationResult {
   lineCount: number;
 }
 
+// Pre-compiled regex to quickly skip lines that do not contain block keywords
+const HAS_KEYWORD_RE = /\b(MODULE|ENDMODULE|PROC|ENDPROC|FUNC|ENDFUNC|IF|ENDIF|FOR|ENDFOR|WHILE|ENDWHILE|TEST|ENDTEST|TRY|ENDTRY)\b/i;
+// Pre-compiled regex for splitting tokens
+const SPLIT_RE = /[\s(),;:=+*/\-<>\[\]{}"\\]+/;
+
 /**
  * Validate RAPID source code for structural block balance.
  * Does NOT validate semantics — only block matching.
@@ -53,16 +58,35 @@ export function validateRapidCode(code: string): RapidValidationResult {
   const lines = clean.split("\n");
   const stack: BlockEntry[] = [];
 
+  // Track counts in a single pass for warnings
+  let hasModule = false;
+  let procCount = 0;
+  let funcCount = 0;
+
+  const MODULE_RE = /^\s*MODULE\s+\w+/i;
+  const PROC_RE = /^\s*PROC\s+/i;
+  const FUNC_RE = /^\s*FUNC\s+/i;
+
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
     const lineNum = i + 1;
+
+    // Track for warnings in the same pass
+    if (MODULE_RE.test(rawLine)) hasModule = true;
+    if (PROC_RE.test(rawLine)) procCount++;
+    if (FUNC_RE.test(rawLine)) funcCount++;
+
+    // Fast-path: Skip tokenization completely if no block keywords exist on this line
+    if (!HAS_KEYWORD_RE.test(rawLine)) {
+      continue;
+    }
 
     // Tokenize the line (case-insensitive for RAPID keywords)
     // Remove string literals before tokenizing so keywords inside strings (e.g. "ENDIF", "PROC") are ignored
     const noStrings = rawLine.replace(/"(?:[^"\\]|\\.)*"/g, '""');
     const tokens = noStrings
       .toUpperCase()
-      .split(/[\s(),;:=+*/\-<>\[\]{}"\\]+/)
+      .split(SPLIT_RE)
       .filter((t) => t.length > 0);
 
     // Skip identifier tokens after MODULE, PROC, FUNC declarations
@@ -138,15 +162,14 @@ export function validateRapidCode(code: string): RapidValidationResult {
   }
 
   // ── Warnings ───────────────────────────────────────────
-  const hasModule =
-    lines.some((l) => /^\s*MODULE\s+\w+/i.test(l)) ||
-    !lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l));
-  if (!hasModule && lines.some((l) => /^\s*(?:PROC|FUNC)\s+/i.test(l))) {
+  // A file is considered a fragment if it lacks a MODULE wrapper but contains PROC/FUNCs.
+  // Note: the original logic did: `hasModule = lines.some(MODULE) || !lines.some(PROC|FUNC)`.
+  // Here, we track it simply: if no MODULE but has PROC/FUNC, it's a fragment.
+  const isFragment = !hasModule && (procCount > 0 || funcCount > 0);
+  if (isFragment) {
     warnings.push("No MODULE wrapper found — code may be a fragment");
   }
 
-  const procCount = lines.filter((l) => /^\s*PROC\s+/i.test(l)).length;
-  const funcCount = lines.filter((l) => /^\s*FUNC\s+/i.test(l)).length;
   if (procCount === 0 && funcCount === 0 && lines.length > 5) {
     warnings.push("No PROC or FUNC found in module");
   }
