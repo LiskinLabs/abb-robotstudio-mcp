@@ -174,16 +174,39 @@ export async function mastershipRelease(
 
 // ── XML Extraction ──────────────────────────────────────────
 
+// ⚡ Bolt: Cache RegExp objects to prevent recompilation on every extraction.
+// This improves performance significantly for endpoints like rws_get_position
+// which do 10+ extractions per API call.
+const _extractCache = new Map<string, RegExp>();
+const _extractAllCache = new Map<string, RegExp>();
+
 export function rwsExtract(xml: string, tag: string): string {
-  const m =
-    xml.match(new RegExp(`class="${tag}"[^>]*>([^<]*)<`, "i")) ??
-    xml.match(new RegExp(`<${tag}[^>]*>([^<]*)</${tag}>`, "i"));
+  let re1 = _extractCache.get(tag);
+  if (!re1) {
+    re1 = new RegExp(`class="${tag}"[^>]*>([^<]*)<`, "i");
+    _extractCache.set(tag, re1);
+  }
+  let m = xml.match(re1);
+  if (!m) {
+    let re2 = _extractCache.get(tag + "_fallback");
+    if (!re2) {
+      re2 = new RegExp(`<${tag}[^>]*>([^<]*)</${tag}>`, "i");
+      _extractCache.set(tag + "_fallback", re2);
+    }
+    m = xml.match(re2);
+  }
   return m?.[1]?.trim() ?? "";
 }
 
 export function rwsExtractAll(xml: string, field: string): string[] {
   const results: string[] = [];
-  const re = new RegExp(`class="${field}"[^>]*>([^<]*)<`, "gi");
+  let re = _extractAllCache.get(field);
+  if (!re) {
+    re = new RegExp(`class="${field}"[^>]*>([^<]*)<`, "gi");
+    _extractAllCache.set(field, re);
+  }
+  // Reset lastIndex because RegExp with 'g' flag is stateful
+  re.lastIndex = 0;
   let m;
   while ((m = re.exec(xml)) !== null) results.push((m[1] ?? "").trim());
   return results;
