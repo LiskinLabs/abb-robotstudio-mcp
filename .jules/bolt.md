@@ -1,0 +1,3 @@
+## 2023-10-27 - Regex Instantiation in Utility Functions
+**Learning:** In the `rws-client.ts`, XML extraction utilities (`rwsExtract`, `rwsExtractAll`) were compiling regular expressions on every invocation. When parsing large responses or looping over elements, this instantiation adds significant overhead. Additionally, when caching global RegExps (`/g`), it is crucial to reset `.lastIndex = 0` prior to use.
+**Action:** Always inspect repetitive string manipulation and data extraction methods for RegExp recreation. Memoize Regex objects whenever the dynamic input space is small or constant (like XML tags). Ensure `lastIndex` is handled correctly for global memoized expressions.
